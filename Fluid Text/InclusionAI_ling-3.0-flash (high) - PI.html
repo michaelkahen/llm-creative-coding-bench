@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MICHAEL — Particle Assembly</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #0a0a0f;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        cursor: crosshair;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <script>
+      (() => {
+        const canvas = document.getElementById("c");
+        const ctx = canvas.getContext("2d");
+        const W = () => (canvas.width = window.innerWidth);
+        const H = () => (canvas.height = window.innerHeight);
+        W();
+        H();
+        window.addEventListener("resize", () => {
+          W();
+          H();
+          init();
+        });
+
+        /* ── Configuration ── */
+        const TEXT = "MICHAEL";
+        const PARTICLE_COUNT = 900;
+        const FONT_SIZE = 160;
+        const FONT = `900 ${FONT_SIZE}px "Arial Black", "Helvetica Neue", Arial, sans-serif`;
+        const SPRING_K = 0.06;
+        const DAMPING = 0.84;
+        const JITTER = 0.15;
+        const IDLE_AMP = 0.6;
+        const IDLE_FREQ = 0.0008;
+        const REPULSE_RADIUS = 120;
+        const REPULSE_FORCE = 3.5;
+        const SETTLE_THRESHOLD = 0.05;
+
+        /* ── Offscreen canvas for target sampling ── */
+        const offCanvas = document.createElement("canvas");
+        const offCtx = offCanvas.getContext("2d");
+
+        /* ── Particle class ── */
+        class Particle {
+          constructor() {
+            this.x = 0;
+            this.y = 0;
+            this.vx = 0;
+            this.vy = 0;
+            this.tx = 0;
+            this.ty = 0;
+            this.active = false;
+            this.phase = Math.random() * Math.PI * 2;
+            this.hue = 200 + Math.random() * 40;
+            this.size = 1.5 + Math.random() * 2;
+            this.brightness = 0.5 + Math.random() * 0.5;
+          }
+        }
+
+        const particles = [];
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+          particles.push(new Particle());
+        }
+
+        /* ── Target sampling ── */
+        let targets = [];
+        let mouseX = -9999,
+          mouseY = -9999;
+
+        function sampleTargets() {
+          offCanvas.width = canvas.width;
+          offCanvas.height = canvas.height;
+          offCtx.clearRect(0, 0, offCanvas.width, offCanvas.height);
+          offCtx.font = FONT;
+          offCtx.fillStyle = "#ffffff";
+          offCtx.textBaseline = "middle";
+          offCtx.textAlign = "center";
+
+          /* Measure text to center it */
+          const metrics = offCtx.measureText(TEXT);
+          const textW = metrics.width;
+          const startX = (offCanvas.width - textW) / 2 + textW / 2;
+          const startY = offCanvas.height / 2;
+
+          /* Render each letter with slight spacing for legibility */
+          const letterSpacing = (textW / TEXT.length) * 0.15;
+          const totalWidth = textW + (TEXT.length - 1) * letterSpacing;
+          const offsetX = (offCanvas.width - totalWidth) / 2;
+
+          offCtx.font = FONT;
+          offCtx.fillStyle = "#ffffff";
+          offCtx.textBaseline = "middle";
+
+          let cursorX = offsetX;
+          for (let i = 0; i < TEXT.length; i++) {
+            const ch = TEXT[i];
+            const charWidth = offCtx.measureText(ch).width;
+            offCtx.save();
+            offCtx.translate(cursorX + charWidth / 2, startY);
+            offCtx.fillText(ch, 0, 0);
+            offCtx.restore();
+            cursorX += charWidth + letterSpacing;
+          }
+
+          /* Sample non-transparent pixels */
+          const imageData = offCtx.getImageData(
+            0,
+            0,
+            offCanvas.width,
+            offCanvas.height,
+          );
+          const data = imageData.data;
+          const sampled = [];
+          /* Sample every 2nd pixel for performance, then sub-sample */
+          const step = 2;
+          for (let y = 0; y < offCanvas.height; y += step) {
+            for (let x = 0; x < offCanvas.width; x += step) {
+              const idx = (y * offCanvas.width + x) * 4;
+              const alpha = data[idx + 3];
+              if (alpha > 30) {
+                sampled.push(x, y);
+              }
+            }
+          }
+
+          /* If we have fewer sampled points than particles, duplicate with jitter */
+          targets = [];
+          if (sampled.length / 2 >= PARTICLE_COUNT) {
+            /* Enough targets — pick random subset */
+            const indices = new Set();
+            while (indices.size < PARTICLE_COUNT) {
+              indices.add(Math.floor(Math.random() * (sampled.length / 2)));
+            }
+            for (const idx of indices) {
+              targets.push(sampled[idx * 2], sampled[idx * 2 + 1]);
+            }
+          } else {
+            /* Not enough — use all and add jitter duplicates */
+            for (let i = 0; i < sampled.length / 2; i++) {
+              targets.push(sampled[i * 2], sampled[i * 2 + 1]);
+            }
+            while (targets.length / 2 < PARTICLE_COUNT) {
+              const src = Math.floor(Math.random() * (sampled.length / 2));
+              targets.push(
+                sampled[src * 2] + (Math.random() - 0.5) * 8,
+                sampled[src * 2 + 1] + (Math.random() - 0.5) * 8,
+              );
+            }
+          }
+        }
+
+        /* ── Init ── */
+        function init() {
+          sampleTargets();
+          const cx = canvas.width / 2;
+          const cy = canvas.height / 2;
+
+          for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const p = particles[i];
+            /* Scatter randomly across canvas */
+            p.x = Math.random() * canvas.width;
+            p.y = Math.random() * canvas.height;
+            p.vx = (Math.random() - 0.5) * 2;
+            p.vy = (Math.random() - 0.5) * 2;
+
+            /* Assign a target */
+            const ti = i % targets.length;
+            p.tx = targets[ti * 2];
+            p.ty = targets[ti * 2 + 1];
+            p.active = true;
+            p.phase = Math.random() * Math.PI * 2;
+          }
+        }
+
+        init();
+
+        /* ── Mouse tracking ── */
+        canvas.addEventListener("mousemove", (e) => {
+          mouseX = e.clientX;
+          mouseY = e.clientY;
+        });
+        canvas.addEventListener("mouseleave", () => {
+          mouseX = -9999;
+          mouseY = -9999;
+        });
+
+        /* ── Animation loop ── */
+        let time = 0;
+        let allSettled = false;
+
+        function animate() {
+          time++;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+          /* Subtle background gradient */
+          const bgGrad = ctx.createRadialGradient(
+            canvas.width / 2,
+            canvas.height / 2,
+            0,
+            canvas.width / 2,
+            canvas.height / 2,
+            canvas.width * 0.7,
+          );
+          bgGrad.addColorStop(0, "#0f0f1a");
+          bgGrad.addColorStop(1, "#0a0a0f");
+          ctx.fillStyle = bgGrad;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          let maxVel = 0;
+
+          for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const p = particles[i];
+            if (!p.active) continue;
+
+            /* Spring force toward target */
+            const dx = p.tx - p.x;
+            const dy = p.ty - p.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+
+            /* Idle breathing: perturb target slightly over time */
+            const breatheX = Math.sin(time * IDLE_FREQ + p.phase) * IDLE_AMP;
+            const breatheY =
+              Math.cos(time * IDLE_FREQ * 0.7 + p.phase) * IDLE_AMP;
+            const effectiveTx = p.tx + breatheX;
+            const effectiveTy = p.ty + breatheY;
+
+            const edx = effectiveTx - p.x;
+            const edy = effectiveTy - p.y;
+
+            /* Spring + damping */
+            const fx = SPRING_K * edx - p.vx * (1 - DAMPING);
+            const fy = SPRING_K * edy - p.vy * (1 - DAMPING);
+
+            p.vx += fx;
+            p.vy += fy;
+
+            /* Jitter for organic feel */
+            p.vx += (Math.random() - 0.5) * JITTER;
+            p.vy += (Math.random() - 0.5) * JITTER;
+
+            /* Mouse repulsion */
+            const mdx = p.x - mouseX;
+            const mdy = p.y - mouseY;
+            const mDist = Math.sqrt(mdx * mdx + mdy * mdy);
+            if (mDist < REPULSE_RADIUS && mDist > 0.1) {
+              const force =
+                ((REPULSE_RADIUS - mDist) / REPULSE_RADIUS) * REPULSE_FORCE;
+              p.vx += (mdx / mDist) * force;
+              p.vy += (mdy / mDist) * force;
+            }
+
+            /* Velocity cap */
+            const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
+            if (speed > 8) {
+              p.vx = (p.vx / speed) * 8;
+              p.vy = (p.vy / speed) * 8;
+            }
+
+            p.x += p.vx;
+            p.y += p.vy;
+
+            if (speed > maxVel) maxVel = speed;
+
+            /* Draw particle with glow */
+            const alpha = p.brightness * (0.6 + 0.4 * Math.min(speed / 3, 1));
+            const hue = p.hue + Math.sin(time * 0.01 + p.phase) * 10;
+
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            ctx.shadowBlur = 6;
+            ctx.shadowColor = `hsla(${hue}, 80%, 60%, 0.6)`;
+            ctx.fillStyle = `hsla(${hue}, 70%, 70%, ${alpha})`;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+
+          /* Check if settled for idle state */
+          if (maxVel < SETTLE_THRESHOLD && time > 120) {
+            allSettled = true;
+          }
+
+          requestAnimationFrame(animate);
+        }
+
+        animate();
+      })();
+    </script>
+  </body>
+</html>
+<!--
+Target positions are sampled by rendering the word "MICHAEL" in bold 160px Arial Black onto an offscreen canvas, then reading the pixel data with getImageData and collecting the (x, y) coordinates of all pixels with alpha > 30. Each particle is assigned one of these sampled coordinates as its target, with duplicates and slight jitter added if the sample count is fewer than the particle count.
+
+Spring physics are tuned with stiffness k=0.06 and damping=0.84, giving a slow, overshoot-and-settle convergence that feels organic rather than mechanical. The damping factor of 0.84 means velocity retains ~16% of its magnitude each frame, producing a gentle deceleration. A small jitter term (0.15) and per-particle phase offsets create subtle variation in arrival timing, while the idle breathing perturbation (amplitude 0.6, frequency 0.0008) keeps particles in a constant state of minimal motion after assembly.
+-->
