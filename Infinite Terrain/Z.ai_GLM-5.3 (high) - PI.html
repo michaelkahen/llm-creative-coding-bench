@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>ASCII TERRA — infinite procedural landscape</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #04050a;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      canvas {
+        box-shadow: 0 0 80px rgba(0, 0, 0, 0.9);
+        border-radius: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <script>
+      "use strict";
+      /* ======================= grid / canvas ======================= */
+      const W = 118,
+        H = 42; // character grid size (cols x rows)
+      const YH = Math.round(H * 0.42); // horizon row
+      const FS = 14,
+        CH = 14; // font size / row height (css px)
+      const cv = document.getElementById("c"),
+        ctx = cv.getContext("2d");
+      const DPR = Math.min(window.devicePixelRatio || 1, 2);
+      ctx.font = FS * DPR + "px monospace";
+      const CW = ctx.measureText("█").width / DPR; // character advance (css px)
+      cv.width = Math.round(W * CW * DPR);
+      cv.height = H * CH * DPR;
+      cv.style.width = W * CW + "px";
+      cv.style.height = H * CH + "px";
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.font = FS + "px monospace";
+      ctx.textBaseline = "top";
+
+      const N = W * H;
+      const chars = new Array(N).fill(" ");
+      const colr = new Int8Array(N);
+      const idx = (x, y) => y * W + x;
+      const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+      function put(x, y, ch, c) {
+        if (x < 0 || x >= W || y < 0 || y >= H) return;
+        const k = idx(x, y);
+        chars[k] = ch;
+        colr[k] = c;
+      }
+
+      /* ======================= noise from scratch ======================= */
+      // integer lattice hash -> deterministic pseudo-random in [0,1)
+      function hash2(x, y) {
+        let h = Math.imul(x | 0, 0x27d4eb2d) ^ Math.imul(y | 0, 0x165667b1);
+        h = Math.imul(h ^ (h >>> 15), 0x2545f491);
+        h ^= h >>> 13;
+        h = Math.imul(h, 0x27d4eb2d);
+        h ^= h >>> 16;
+        return (h >>> 0) / 4294967296;
+      }
+      // 2D value noise: hash the lattice corners, quintic-fade bilinear blend
+      function vnoise(x, y) {
+        const xi = Math.floor(x),
+          yi = Math.floor(y),
+          xf = x - xi,
+          yf = y - yi;
+        const u = xf * xf * xf * (xf * (xf * 6 - 15) + 10);
+        const v = yf * yf * yf * (yf * (yf * 6 - 15) + 10);
+        const a = hash2(xi, yi),
+          b = hash2(xi + 1, yi);
+        const c = hash2(xi, yi + 1),
+          d = hash2(xi + 1, yi + 1);
+        return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+      }
+      // fractal Brownian motion: layered octaves at doubling frequency
+      function fbm(x, y, oct) {
+        let s = 0,
+          a = 0.5,
+          f = 1,
+          n = 0;
+        for (let o = 0; o < oct; o++) {
+          s += a * vnoise(x * f, y * f);
+          n += a;
+          a *= 0.5;
+          f *= 2;
+        }
+        return s / n;
+      }
+      // ridged variant (1-|2n-1|)^2 -> sharp mountain crests
+      function ridged(x, y, oct) {
+        let s = 0,
+          a = 0.5,
+          f = 1,
+          n = 0;
+        for (let o = 0; o < oct; o++) {
+          const r = 1 - Math.abs(2 * vnoise(x * f, y * f) - 1);
+          s += a * r * r;
+          n += a;
+          a *= 0.5;
+          f *= 2;
+        }
+        return s / n;
+      }
+
+      /* ======================= palette (night -> day) ======================= */
+      const C = {
+        star: [
+          [235, 240, 255],
+          [240, 245, 255],
+        ],
+        cloud: [
+          [38, 46, 70],
+          [250, 251, 255],
+        ],
+        far: [
+          [24, 32, 58],
+          [122, 148, 184],
+        ],
+        water: [
+          [13, 32, 56],
+          [52, 120, 182],
+        ],
+        glint: [
+          [150, 165, 200],
+          [255, 228, 130],
+        ],
+        sand: [
+          [95, 84, 58],
+          [216, 192, 138],
+        ],
+        grass: [
+          [22, 44, 26],
+          [74, 138, 58],
+        ],
+        rock: [
+          [54, 54, 60],
+          [136, 130, 118],
+        ],
+        snow: [
+          [148, 156, 184],
+          [255, 255, 255],
+        ],
+        earth: [
+          [42, 34, 28],
+          [108, 86, 60],
+        ],
+        tree: [
+          [16, 40, 18],
+          [38, 90, 32],
+        ],
+      };
+      const CK = Object.keys(C);
+      const P = {};
+      CK.forEach((n, i) => (P[n] = i));
+      P.sun = CK.length;
+      P.moon = CK.length + 1;
+      const mix = (a, b, f) => [
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
+      ];
+      const css = (c) =>
+        "rgb(" + (c[0] | 0) + "," + (c[1] | 0) + "," + (c[2] | 0) + ")";
+
+      /* ======================= static scene data ======================= */
+      const RAMP = " .:-=+*#%@"; // brightness -> character
+      const WCH = "·-~≈"; // water surface chars
+      const WL = 0.34,
+        DAY = 48; // water level (elevation), day length (s)
+      const gT = new Int16Array(W),
+        fT = new Int16Array(W);
+      const hF = new Float32Array(W),
+        eA = new Float32Array(W);
+      const stars = [];
+      for (let n = 0; n < 130; n++)
+        stars.push({
+          x: (hash2(n, 11) * W) | 0,
+          y: (hash2(n, 12) * (YH - 5)) | 0,
+          ph: hash2(n, 13) * 6.283,
+          sp: 0.4 + hash2(n, 14) * 2.2,
+          b: 0.35 + hash2(n, 15) * 0.65,
+        });
+
+      /* ======================= main loop ======================= */
+      function frame(now) {
+        const t = now / 1000;
+
+        // --- day/night cycle ---
+        const p = (t / DAY) % 1,
+          sunEl = Math.sin(p * 6.2832);
+        const mp = (p + 0.5) % 1,
+          mEl = Math.sin(mp * 6.2832);
+        const L = clamp((sunEl + 0.12) * 3.2, 0.04, 1); // daylight factor
+        const warm = clamp(1 - Math.abs(sunEl) * 3.5, 0, 1); // dawn/dusk warmth
+
+        // --- parallax scroll offsets (world columns travelled) ---
+        const oN = t * 9,
+          oF = t * 3,
+          oC = t * 4.6;
+
+        // --- build this frame's palette ---
+        const pal = new Array(P.moon + 1);
+        for (const k of CK) pal[P[k]] = css(mix(C[k][0], C[k][1], L));
+        pal[P.sun] = css(mix([255, 214, 92], [255, 116, 48], warm * 0.85));
+        pal[P.moon] = css([205, 214, 236]);
+
+        // --- sky gradient background (incl. dawn/dusk tint) ---
+        ctx.clearRect(0, 0, W * CW, H * CH);
+        const topC = mix(
+          mix([5, 7, 22], [70, 140, 220], L),
+          [255, 150, 70],
+          warm * 0.35,
+        );
+        const botC = mix(
+          mix([12, 16, 42], [190, 225, 255], L),
+          [255, 140, 60],
+          warm * 0.65,
+        );
+        for (let y = 0; y <= YH; y++) {
+          ctx.fillStyle = css(mix(topC, botC, y / YH));
+          ctx.fillRect(0, y * CH, W * CW, CH + 0.5);
+        }
+        ctx.fillStyle = css(mix(botC, [8, 10, 16], 0.5));
+        ctx.fillRect(0, (YH + 1) * CH, W * CW, (H - YH - 1) * CH);
+
+        chars.fill(" ");
+
+        // --- stars (fixed, twinkling, fade out in daylight) ---
+        if (L < 0.85) {
+          const vis = clamp((1 - L) * 1.5, 0, 1);
+          for (const s of stars) {
+            const b = s.b * vis * (0.65 + 0.35 * Math.sin(t * s.sp + s.ph));
+            if (b > 0.1)
+              put(s.x, s.y, b > 0.85 ? "*" : b > 0.45 ? "+" : "·", P.star);
+          }
+        }
+
+        // --- sun & moon travelling the sky arc ---
+        function disc(cx, cy, rx, ry, ch, col) {
+          const ix = Math.round(cx),
+            iy = Math.round(cy);
+          for (let dy = -2; dy <= 2; dy++)
+            for (let dx = -3; dx <= 3; dx++)
+              if ((dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1)
+                put(ix + dx, iy + dy, ch, col);
+        }
+        const sunX = 2 + (W - 5) * p,
+          sunY = YH - 2 - sunEl * (YH - 7);
+        if (sunEl > -0.04) disc(sunX, sunY, 2.6, 2.0, "@", P.sun);
+        const mX = 2 + (W - 5) * mp,
+          mY = YH - 2 - mEl * (YH - 7);
+        if (mEl > -0.04) {
+          disc(mX, mY, 2.0, 1.7, "O", P.moon);
+          put(Math.round(mX) + 1, Math.round(mY) - 1, "#", P.moon);
+        }
+
+        // --- clouds: second noise field, own scroll speed -> parallax ---
+        for (let y = 1; y < YH - 2; y++)
+          for (let i = 0; i < W; i++) {
+            const d = fbm((i + oC) * 0.045, y * 0.11 + t * 0.012, 3);
+            if (d > 0.6) {
+              const k = (d - 0.6) / 0.4;
+              put(i, y, k < 0.45 ? "░" : k < 0.8 ? "▒" : "▓", P.cloud);
+            }
+          }
+
+        // --- far mountain range (ridged fBm, slowest scroll, hazy) ---
+        for (let i = 0; i < W; i++) {
+          const rf = ridged((i + oF) * 0.016, oF * 0.005 + 37.2, 4);
+          hF[i] = Math.min(1 + rf * rf * 15, YH - 3);
+          fT[i] = Math.round(YH - hF[i]);
+        }
+        for (let i = 0; i < W; i++) {
+          const sl = fT[i > 0 ? i - 1 : 0] - fT[i < W - 1 ? i + 1 : W - 1];
+          const bi = clamp(Math.round(5 + sl * 0.8), 1, 9);
+          const snowy = hF[i] > 9.2;
+          for (let y = fT[i]; y <= YH; y++) {
+            const d = y - fT[i];
+            if (snowy && d < 2) put(i, y, RAMP[8], P.snow);
+            else put(i, y, RAMP[clamp(bi - (d >> 2), 1, 9)], P.far);
+          }
+        }
+
+        // --- near terrain: pass 1 = elevations (fBm along a drifting slice) ---
+        for (let i = 0; i < W; i++) {
+          const e = fbm((i + oN) * 0.03, oN * 0.01 + 11.3, 5);
+          eA[i] = e;
+          if (e < WL)
+            gT[i] = Math.round(YH + (e / WL) * 5); // water
+          else {
+            const tt = Math.pow((e - WL) / (1 - WL), 1.45); // land
+            gT[i] = Math.round(YH + 6 - tt * (YH + 2));
+          }
+        }
+
+        // --- pass 2 = draw haze, water (with sun/moon glitter), land, trees ---
+        let gx = null;
+        if (sunEl > 0.03) gx = sunX;
+        else if (mEl > 0.03) gx = mX;
+        for (let i = 0; i < W; i++) {
+          const top = gT[i],
+            e = eA[i];
+
+          // atmospheric haze band between horizon and the near surface
+          if (top > YH + 2)
+            for (let y = YH + 1; y < top; y++)
+              put(i, y, y - YH < 3 ? ":" : ".", P.far);
+
+          if (e < WL) {
+            // animated water, glitter path under sun/moon
+            for (let y = top; y < H; y++) {
+              const wn = vnoise((i + oN) * 0.55 + t * 0.8, y * 0.8 - t * 0.5);
+              let ch = WCH[clamp((wn * 4) | 0, 0, 3)],
+                col = P.water;
+              if (
+                gx !== null &&
+                Math.abs(i - gx) < 1 + (y - top) * 0.3 &&
+                wn > 0.55
+              ) {
+                ch = "@";
+                col = P.glint;
+              }
+              put(i, y, ch, col);
+            }
+          } else {
+            // land: slope+elevation shading, elevation-based biomes, depth fill
+            const sl = gT[i > 0 ? i - 1 : 0] - gT[i < W - 1 ? i + 1 : W - 1];
+            const bi = clamp(
+              Math.round((0.58 + sl * 0.16 + (e - 0.5) * 0.6) * 9),
+              1,
+              9,
+            );
+            const surf =
+              e > 0.8
+                ? P.snow
+                : e > 0.62
+                  ? P.rock
+                  : e > 0.44
+                    ? P.grass
+                    : P.sand;
+            for (let y = top; y < H; y++) {
+              const d = y - top;
+              if (d < 3) put(i, y, RAMP[bi], surf);
+              else put(i, y, RAMP[Math.max(1, bi - 2 - (d >> 2))], P.earth);
+            }
+            // occasional tree on the grass belt
+            if (e > 0.46 && e < 0.64 && hash2(Math.floor(i + oN), 913) < 0.1)
+              put(i, top - 1, "^", P.tree);
+          }
+        }
+
+        // --- render: one pass per palette colour (cheap fillStyle switching) ---
+        for (let p = 0; p < pal.length; p++) {
+          ctx.fillStyle = pal[p];
+          for (let k = 0; k < N; k++)
+            if (colr[k] === p && chars[k] !== " ")
+              ctx.fillText(chars[k], (k % W) * CW, ((k / W) | 0) * CH);
+        }
+
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>procedural ASCII terrain</title>
+<style>
+  html, body { margin:0; background:#05070f; height:100%; overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center; }
+  canvas { image-rendering:auto; }
+  #legend {
+    position:fixed; left:0; right:0; bottom:6px; text-align:center;
+    color:#3a4450; font:12px "Courier New",monospace; letter-spacing:.5px;
+    text-shadow:0 0 8px #000; pointer-events:none; white-space:pre;
+  }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="legend">  RAMP  .-=+*#%@   value-noise ridges / parallax clouds / day-night / endless scroll&nbsp;&nbsp;</div>
+<script>
+"use strict";
+(function(){
+  var COLS = 110, ROWS = 50;
+  var CW = 9, CH = 14;                 // monospace cell
+  var W = COLS*CW, H = ROWS*CH;
+  var cv = document.getElementById('cv');
+  cv.width = W; cv.height = H;
+  var ctx = cv.getContext('2d');
+  ctx.font = "13px 'Courier New',monospace";
+  ctx.textBaseline = 'top';
+
+  // ---------------- noise from scratch ----------------
+  // deterministic integer hash -> [0,1)
+  function hash2(x, y){
+    var n = x*374761393 + y*668265263;
+    n ^= n>>>13; n *= 1274126177; n ^= n>>>16;
+    return (n & 0x7fffffff) / 0x7fffffff;
+  }
+  function smooth(t){ return t*t*(3 - 2*t); }
+  // 2D value noise: bilinear-interpolate hash values over a unit lattice.
+  function vnoise(x, y){
+    var xi = Math.floor(x), yi = Math.floor(y);
+    var xf = x-xi, yf = y-yi;
+    var ux = smooth(xf), uy = smooth(yf);
+    var a = hash2(xi, yi), b = hash2(xi+1, yi);
+    var c = hash2(xi, yi+1), d = hash2(xi+1, yi+1);
+    return a + (b-a)*ux + (c-a)*uy + (a-b-c+d)*ux*uy;
+  }
+  // fractal octaves (layered value noise)
+  function fbm(x, y, oct){
+    var v=0, no=0, amp=1, f=1;
+    for(var i=0;i<oct;i++){
+      v += amp*vnoise(x*f, y*f); no += amp; amp *= .5; f *= 2;
+    }
+    return v/no;
+  }
+  // ridged multifractal -> sharp mountain silhouettes (peaks toward 1)
+  function ridgeN(x, oct){
+    var v=0, no=0, amp=1, f=1;
+    for(var i=0;i<oct;i++){
+      var n = vnoise(x*f, 3.1);
+      v += (1 - Math.abs(2*n - 1))*amp; no += amp; amp *= .5; f *= 1.9;
+    }
+    return v/no;
+  }
+
+  // elevation for one column: gentle hills + sharp ridges, remapped for contrast
+  function elevAt(c){
+    var x = c + scroll;
+    var hills = fbm(x*0.055 + 17, 7.3, 4);
+    var mtn   = ridgeN(x*0.085 + 81.5, 5);
+    var e = hills*0.58 + mtn*0.9;
+    e = Math.pow(e, 1.25);
+    if(e > 1) e = 1; if(e < 0) e = 0;
+    return e;
+  }
+
+  var RAMP   = " .:-=+*#%@";      // density ramp (light -> heavy)
+  var WRAMP  = " ~ ~;;.,:-";
+  var SROW   = "  '*',";
+  function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+  function lerp(a,b,t){ return a + (b-a)*t; }
+  function hex(r,g,b){ return 'rgb('+(r|0)+','+(g|0)+','+(b|0)+')'; }
+
+  var WATER_E = 0.40;               // valleys below this fill with water
+  var t0 = performance.now();
+  var scroll = 0, last = 0;
+
+  // per-frame column tables
+  var eArr = new Float64Array(COLS);
+  var gTop = new Int32Array(COLS);      // first ground row index (r>=this => ground)
+  var isW  = new Uint8Array(COLS);
+  var farT = new Int32Array(COLS);      // distant ridge top row index
+
+  var chars = new Array(ROWS), colA = new Array(ROWS);
+  for(var rr=0; rr<ROWS; rr++){ chars[rr]=new Array(COLS); colA[rr]=new Array(COLS); }
+
+  function skyColor(rN, lit){
+    var tr=lerp(6,44,lit), tg=lerp(9,96,lit), tb=lerp(30,176,lit);
+    var hr=lerp(14,110,lit), hg=lerp(20,170,lit), hb=lerp(48,228,lit);
+    var glow = Math.exp(-Math.abs(lit-0.32)*9)*Math.max(0,1-rN*0.8); // dawn/dusk tint
+    var r=lerp(tr,hr,rN)+glow*100, g=lerp(tg,hg,rN)+glow*36, b=lerp(tb,hb,rN)-glow*24;
+    return hex(r,g,b);
+  }
+
+  function render(){
+    var t = performance.now()/1000;
+    var dt = Math.min(0.05, t - last); last = t;
+    scroll += dt*13.5;                    // endless horizontal drift (coordinate offset)
+
+    var lit = 0.5 + 0.5*Math.sin(t*0.055);      // day/night 0..1
+    var night = lit < 0.34;
+
+    var wTop = ROWS - Math.round(0.26*ROWS);    // water surface row index
+    for(var c=0; c<COLS; c++){
+      var e = elevAt(c);
+      eArr[c] = e;
+      var gd = Math.round((0.06 + 0.80*e)*ROWS);
+      gTop[c] = ROWS - gd;
+      isW[c] = e < WATER_E ? 1 : 0;
+      var fe = ridgeN((c + scroll*0.62)*0.11 + 3, 3);
+      farT[c] = ROWS - Math.round((0.30 + 0.62*fe)*ROWS);
+    }
+
+    for(var r=0; r<ROWS; r++){
+      var rowC = chars[r], rowA = colA[r];
+      var rN = r/(ROWS-1);                  // 0 top .. 1 horizon
+      for(var c=0; c<COLS; c++){
+        var gT = gTop[c];
+        var e = eArr[c];
+        var ch=' ', col='#000';
+        if(isW[c] === 1 && r >= wTop){
+          // --- water column: animated ripples, deepening color ---
+          var depth = (r - wTop)/(ROWS - wTop);
+          var wave = Math.sin(c*0.55 + t*2.3)*0.3 + 0.5;
+          var wi = Math.floor(clamp((1-depth)*0.45 + wave*0.4, 0, 0.999)*5);
+          ch = WRAMP[wi];
+          var bl = lerp(6, 40, lit), gr = lerp(20, 60, lit), bu = lerp(90,150,lit);
+          var dr = depth*(bu*0.22);
+          col = hex(bl + dr, gr + dr, bu + dr + wave*18);
+        } else if(r >= gT){
+          // --- ground column / terrain ---
+          var depth = (r - gT)/Math.max(1,(ROWS - gT));
+          var tex = vnoise(c*0.35 + t*0.11, r*0.4 + 2.3);
+          var idx = Math.floor(clamp(depth*6.2 + (tex-0.5)*1.6, 0, RAMP.length-1.001));
+          ch = RAMP[idx];
+          var er=lerp(60,160,e), eg=lerp(90,70,e), eb=lerp(30,50,e);
+          er*=(1-depth*0.5); eg*=(1-depth*0.38); eb*=(1-depth*0.3);
+          var lig = lit*0.8 + 0.2;
+          col = hex(er*lig, eg*lig, eb*lig);
+          if(e > 0.72 && depth < 0.3){          // snow cap
+            ch = (idx>4)?'*':'-';
+            col = hex(200*lig+20, 190*lig+22, 200*lig+25);
+          }
+        } else {
+          // --- sky: distant ridge, clouds, stars, or open sky ---
+          if(r >= farT[c] ){
+            var fdp = (r - farT[c])/Math.max(1,(ROWS-1 - farT[c]));
+            var fi = Math.floor(lerp(0.45, 1, fdp)*0.999*(RAMP.length-1));
+            ch = RAMP[fi];
+            col = hex((45+lit*30)*fdp, (40+lit*25)*fdp, (55+lit*35)*fdp);
+          } else {
+            // cloud field (slower parallax than terrain)
+            var cl = vnoise(c*0.09 + scroll*0.33, r*0.7 + t*0.06 + 20);
+            if(cl > 0.62){
+              ch = cl>0.74 ? '#' : '@';
+              col = hex(170+lit*60, 175+lit*55, 185+lit*50);
+            } else if(night && vnoise(c*0.8, t*0.2 + 55) > 0.66){
+              ch = '*'; col = hex(200,200,220);        // twinkling star
+            } else if(rN > 0.72){
+              // faint atmospheric haze near horizon
+              ch = (Math.sin(c*0.7+t*0.4)>0.3)?'.':' ';
+              col = skyColor(rN, lit);
+            } else {
+              ch = ' ';
+              col = skyColor(rN, lit);
+            }
+          }
+        }
+        rowC[c]=ch; rowA[c]=col;
+      }
+    }
+
+    // ---- paint rows as contiguous same-color runs to slash fillText calls ----
+    ctx.fillStyle = '#000'; ctx.fillRect(0,0,W,H);
+    for(var r=0; r<ROWS; r++){
+      var rowC = chars[r], rowA = colA[r];
+      var i=0;
+      while(i<COLS){
+        var j=i; var c0=rowA[i];
+        while(j<COLS && rowA[j]===c0){ j++; }
+        ctx.fillStyle = c0;
+        ctx.fillText(rowC.slice(i,j).join(''), i*CW, r*CH);
+        i=j;
+      }
+    }
+    ctx.fillStyle = 'rgba(120,255,160,0.8)';
+  }
+
+  function loop(){
+    render();
+    setTimeout(loop, 16);
+  }
+  loop();
+})();
+</script>
+</body>
+</html>
