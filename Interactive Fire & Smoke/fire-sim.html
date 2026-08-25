@@ -1,0 +1,812 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Interactive Fire &amp; Smoke</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #000;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+        cursor: crosshair;
+      }
+      #hints {
+        position: fixed;
+        bottom: 8px;
+        left: 8px;
+        color: rgba(255, 160, 60, 0.55);
+        font: 11px/1.5 monospace;
+        pointer-events: none;
+        user-select: none;
+        text-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+        transition: opacity 2s ease;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <div id="hints">
+      Click: Ignite &nbsp;|&nbsp; Shift+Click: Add fuel &nbsp;|&nbsp;
+      Right-drag: Wind gust &nbsp;|&nbsp; Scroll: Wind drift
+    </div>
+    <script>
+      /* ================================================================
+       *  Interactive Fire & Smoke — Grid-Based Combustion Simulation
+       *  ================================================================
+       *
+       *  Physics model (all fields on a fixed 2D grid):
+       *
+       *  1. COMBUSTION
+       *     Each cell stores temperature T, fuel F, and smoke density S.
+       *     When T exceeds an ignition threshold AND fuel is present,
+       *     the cell burns: fuel is consumed, heat and smoke are released.
+       *     Burn rate scales with (T - T_ignite) so hotter cells burn
+       *     faster, creating a positive feedback that naturally limits
+       *     itself as fuel is exhausted or heat dissipates.
+       *
+       *  2. BUOYANCY
+       *     Hot cells experience an upward body force proportional to
+       *     their excess temperature above ambient.  This is the classic
+       *     Rayleigh–Bénard mechanism: warm air is less dense and rises.
+       *     The resulting velocity field carries heat and smoke upward,
+       *     producing the characteristic plume shape without any scripted
+       *     motion.
+       *
+       *  3. ADVECTION (semi-Lagrangian)
+       *     Every frame each field is advected by tracing backward along
+       *     the velocity field and bilinearly interpolating.  This is
+       *     unconditionally stable (no CFL restriction) and produces
+       *     smooth, coherent transport of heat, smoke, and fuel by the
+       *     flow field.  The velocity field itself is also advected,
+       *     which generates natural turbulence and vortex stretching.
+       *
+       *  4. DIFFUSION
+       *     A few Jacobi iterations of explicit diffusion smooth temperature
+       *     and smoke fields, spreading heat to neighbours and giving
+       *     flames their soft edges.  The diffusion rate is chosen well
+       *     below the stability limit (rate ≤ 0.25 for 2D explicit).
+       *
+       *  5. DISSIPATION
+       *     Temperature decays exponentially (cooling by radiation and
+       *     convection), smoke density decays (particles settle and
+       *     disperse), and velocity is damped (viscous friction).
+       *     These guarantees that all quantities remain bounded for
+       *     arbitrarily long runtimes — heat cannot grow forever, smoke
+       *     eventually clears, and velocity stays finite.
+       *
+       *  6. WIND
+       *     A slowly drifting background wind vector is added to every
+       *     cell each frame.  User interactions (right-drag) add local
+       *     gusts that advect through the velocity field, producing
+       *     coherent directional motion rather than independent noise.
+       *
+       *  Written for the pi coding agent harness.
+       * ================================================================ */
+
+      (function () {
+        "use strict";
+
+        /* ---------- Canvas & grid setup ---------- */
+        const canvas = document.getElementById("c");
+        const ctx = canvas.getContext("2d");
+        ctx.imageSmoothingEnabled = false;
+
+        // Simulation grid resolution (cells).  Must be at least ~100×70.
+        const GW = 160;
+        const GH = 100;
+        const N = GW * GH;
+
+        /* ---------- Simulation parameters ---------- */
+        // Combustion: fuel burns when T > T_IGNITE.  Burn rate is proportional
+        // to how far above ignition the cell is, capped by available fuel.
+        const T_IGNITE = 0.25; // temperature threshold for combustion
+        const COMB_RATE = 0.008; // max fuel burned per frame at T_MAX (reduced for sustainability)
+        const HEAT_PER_FUEL = 0.55; // temperature gained per unit fuel burned (increased so fire sustains)
+        const SMOKE_PER_FUEL = 0.5; // smoke density gained per unit fuel burned
+        const COOL_RATE = 0.998; // temperature decay per frame (exponential cooling)
+        const SMOKE_DECAY = 0.9985; // smoke decay per frame
+        const BUOYANCY = 0.22; // upward velocity per unit excess temperature
+        const VISCOSITY = 0.996; // velocity damping per frame
+        const DIFF_RATE = 0.12; // diffusion rate per Jacobi iteration (reduced to prevent heat loss)
+        const DIFF_ITERS = 2; // diffusion iterations per frame
+        const WIND_DRIFT = 0.0004; // background wind random-walk speed
+        const WIND_MAX = 0.35; // max background wind magnitude
+        const FUEL_ADD = 0.6; // fuel added per interaction
+        const GUST_RAD = 7; // wind gust radius (cells)
+        const GUST_STR = 0.35; // wind gust strength
+        const MAX_EMBERS = 120; // cap on simultaneous ember particles
+        const AMBIENT_TEMP = 0.004; // tiny background temperature
+
+        /* ---------- Field allocation (typed arrays, pre-allocated) ---------- */
+        const T = new Float32Array(N); // temperature
+        const F = new Float32Array(N); // fuel density
+        const S = new Float32Array(N); // smoke density
+        const vx = new Float32Array(N); // velocity x
+        const vy = new Float32Array(N); // velocity y
+        const obs = new Uint8Array(N); // obstacle flag (0 or 1)
+
+        // Temporary buffers used during advection (double-buffer pattern)
+        const Tb = new Float32Array(N);
+        const Fb = new Float32Array(N);
+        const Sb = new Float32Array(N);
+        const vxb = new Float32Array(N);
+        const vyb = new Float32Array(N);
+
+        // ImageData for rendering (reused every frame, no per-frame allocation)
+        const imageData = ctx.createImageData(GW, GH);
+        const pix = imageData.data; // Uint8ClampedArray, length = N * 4
+
+        /* ---------- Ember particle system (secondary visual effect only) ---------- */
+        const embers = [];
+
+        function spawnEmber(gx, gy) {
+          if (embers.length >= MAX_EMBERS) return;
+          embers.push({
+            x: gx + 0.5,
+            y: gy + 0.5,
+            vx: (Math.random() - 0.5) * 0.008,
+            vy: -0.015 - Math.random() * 0.025,
+            life: 0.4 + Math.random() * 0.6,
+            maxLife: 0.4 + Math.random() * 0.6,
+            sz: 1 + Math.random() * 1.5,
+          });
+        }
+
+        function updateEmbers() {
+          let w = 0;
+          for (let i = 0; i < embers.length; i++) {
+            const e = embers[i];
+            e.x += e.vx;
+            e.y += e.vy;
+            e.vy -= 0.0008; // slight buoyancy
+            e.life -= 1;
+            if (e.life > 0) embers[w++] = e;
+          }
+          embers.length = w;
+        }
+
+        /* ---------- Color lookup table for temperature ---------- */
+        // Precomputed 256-entry RGB gradient: black → dark red → red →
+        // orange → yellow → white.  This avoids per-pixel branching at
+        // render time and gives a convincing flame palette.
+        const COLOR_LUT = new Uint8Array(256 * 3);
+        (function buildLUT() {
+          for (let i = 0; i < 256; i++) {
+            const t = i / 255;
+            let r, g, b;
+            if (t < 0.12) {
+              // black → very dark red
+              const s = t / 0.12;
+              r = s * 30;
+              g = 0;
+              b = 0;
+            } else if (t < 0.28) {
+              // dark red → red
+              const s = (t - 0.12) / 0.16;
+              r = 30 + s * 170;
+              g = s * 8;
+              b = 0;
+            } else if (t < 0.48) {
+              // red → orange
+              const s = (t - 0.28) / 0.2;
+              r = 200 + s * 55;
+              g = s * 80;
+              b = 0;
+            } else if (t < 0.68) {
+              // orange → yellow-orange
+              const s = (t - 0.48) / 0.2;
+              r = 255;
+              g = 80 + s * 140;
+              b = s * 20;
+            } else if (t < 0.85) {
+              // yellow → pale yellow
+              const s = (t - 0.68) / 0.17;
+              r = 255;
+              g = 220 + s * 35;
+              b = 20 + s * 60;
+            } else {
+              // pale yellow → white
+              const s = (t - 0.85) / 0.15;
+              r = 255;
+              g = 255;
+              b = 80 + s * 175;
+            }
+            COLOR_LUT[i * 3] = r | 0;
+            COLOR_LUT[i * 3 + 1] = g | 0;
+            COLOR_LUT[i * 3 + 2] = b | 0;
+          }
+        })();
+
+        /* ---------- Utility: bilinear interpolation ---------- */
+        // Samples field[] at continuous (x, y) in grid coordinates.
+        // Clamps to the grid boundary so we never read out-of-bounds.
+        function bilinear(field, x, y) {
+          const x0 = x | 0;
+          const y0 = y | 0;
+          const x1 = Math.min(x0 + 1, GW - 1);
+          const y1 = Math.min(y0 + 1, GH - 1);
+          const fx = x - x0;
+          const fy = y - y0;
+          const i00 = y0 * GW + x0;
+          const i10 = y0 * GW + x1;
+          const i01 = y1 * GW + x0;
+          const i11 = y1 * GW + x1;
+          return (
+            (1 - fx) * (1 - fy) * field[i00] +
+            fx * (1 - fy) * field[i10] +
+            (1 - fx) * fy * field[i01] +
+            fx * fy * field[i11]
+          );
+        }
+
+        /* ---------- Semi-Lagrangian advection ---------- */
+        // For each cell, trace backward along the velocity field by one
+        // time step, then bilinearly interpolate the field value at that
+        // back-traced position.  This is unconditionally stable (no CFL
+        // restriction) and produces smooth, coherent transport.
+        function advect(field, out, vxF, vyF) {
+          for (let j = 0; j < GH; j++) {
+            const rowOff = j * GW;
+            for (let i = 0; i < GW; i++) {
+              const idx = rowOff + i;
+              if (obs[idx]) {
+                out[idx] = field[idx];
+                continue;
+              }
+              // Trace backward: position at previous time step
+              const bx = i + 0.5 - vxF[idx];
+              const by = j + 0.5 - vyF[idx];
+              out[idx] = bilinear(field, bx, by);
+            }
+          }
+        }
+
+        /* ---------- Diffusion (Jacobi iterations) ---------- */
+        // Each iteration blends each cell with its four cardinal neighbours.
+        // The rate is kept below 0.25 for 2D explicit stability.
+        // Obstacle cells are skipped (they don't diffuse).
+        function diffuse(field, out, rate, iters) {
+          for (let iter = 0; iter < iters; iter++) {
+            for (let j = 1; j < GH - 1; j++) {
+              const rowOff = j * GW;
+              for (let i = 1; i < GW - 1; i++) {
+                const idx = rowOff + i;
+                if (obs[idx]) {
+                  out[idx] = field[idx];
+                  continue;
+                }
+                out[idx] =
+                  field[idx] +
+                  rate *
+                    (field[idx - 1] +
+                      field[idx + 1] +
+                      field[idx - GW] +
+                      field[idx + GW] -
+                      4 * field[idx]);
+              }
+            }
+            // Copy out back into field for next iteration
+            field.set(out);
+          }
+        }
+
+        /* ---------- Combustion update ---------- */
+        // If a cell is hot enough (above ignition threshold) and has fuel,
+        // it burns: fuel is consumed, temperature rises, smoke is produced.
+        // Burn rate is proportional to (T - T_ignite) / (T_MAX - T_ignite),
+        // so hotter cells burn faster.  Temperature is capped at T_MAX = 1.0.
+        // Combustion stops naturally when fuel is exhausted or temperature
+        // drops below the ignition threshold (cooling takes care of this).
+        function combustion() {
+          for (let idx = 0; idx < N; idx++) {
+            if (obs[idx]) continue;
+            const temp = T[idx];
+            if (temp <= T_IGNITE || F[idx] <= 0) continue;
+            // Burn rate scales with how far above ignition we are
+            const excess = (temp - T_IGNITE) / (1.0 - T_IGNITE);
+            const burn = Math.min(F[idx], COMB_RATE * excess);
+            F[idx] -= burn;
+            T[idx] = Math.min(1.0, T[idx] + burn * HEAT_PER_FUEL);
+            S[idx] = Math.min(1.0, S[idx] + burn * SMOKE_PER_FUEL);
+            // Chance to spawn an ember (secondary visual effect)
+            if (burn > 0.002 && Math.random() < 0.08) {
+              spawnEmber(idx % GW, (idx / GW) | 0);
+            }
+          }
+        }
+
+        /* ---------- Buoyancy ---------- */
+        // Hot cells experience an upward force proportional to their excess
+        // temperature above ambient.  This is the physical mechanism behind
+        // smoke and flame rising: warm air is less dense and buoyantly
+        // accelerates upward.  The resulting velocity field then advects
+        // heat and smoke, creating the familiar plume shape.
+        function buoyancy() {
+          for (let idx = 0; idx < N; idx++) {
+            if (obs[idx]) continue;
+            const excess = T[idx] - AMBIENT_TEMP;
+            if (excess > 0) {
+              vy[idx] += BUOYANCY * excess;
+            }
+          }
+        }
+
+        /* ---------- Wind (background + user gusts) ---------- */
+        // A slowly drifting background wind vector is added to every cell.
+        // The wind target wanders randomly, and the actual wind smoothly
+        // follows it (low-pass filter), producing coherent directional
+        // motion rather than independent random movement per cell.
+        let windX = 0,
+          windY = 0,
+          windTargetX = 0,
+          windTargetY = 0;
+        let windTimer = 0;
+
+        function updateWind() {
+          // Re-target wind every ~120 frames
+          windTimer--;
+          if (windTimer <= 0) {
+            windTargetX = (Math.random() - 0.5) * WIND_MAX * 2;
+            windTargetY = (Math.random() - 0.5) * WIND_MAX * 0.4;
+            windTimer = (80 + Math.random() * 160) | 0;
+          }
+          // Smoothly follow target
+          windX += (windTargetX - windX) * 0.02;
+          windY += (windTargetY - windY) * 0.02;
+          // Apply to all cells
+          for (let idx = 0; idx < N; idx++) {
+            if (obs[idx]) continue;
+            vx[idx] += windX;
+            vy[idx] += windY;
+          }
+        }
+
+        /* ---------- Velocity damping (viscosity) ---------- */
+        // Exponential decay of velocity prevents unbounded growth and
+        // ensures numerical stability over long runtimes.
+        function dampVelocity() {
+          for (let idx = 0; idx < N; idx++) {
+            if (obs[idx]) {
+              vx[idx] = 0;
+              vy[idx] = 0;
+              continue;
+            }
+            vx[idx] *= VISCOSITY;
+            vy[idx] *= VISCOSITY;
+          }
+        }
+
+        /* ---------- Turbulence (small random perturbations) ---------- */
+        // Temperature-dependent random velocity kicks create the flickering,
+        // chaotic detail of real flames.  The perturbation is proportional
+        // to local temperature so hot regions flicker more.
+        function turbulence() {
+          for (let idx = 0; idx < N; idx++) {
+            if (obs[idx] || T[idx] < 0.08) continue;
+            const strength = T[idx] * 0.012;
+            vx[idx] += (Math.random() - 0.5) * strength;
+            vy[idx] += (Math.random() - 0.5) * strength * 0.5;
+          }
+        }
+
+        /* ---------- Main simulation update ---------- */
+        function update() {
+          // 1. Advect all fields by the velocity field
+          advect(T, Tb, vx, vy);
+          T.set(Tb);
+          advect(F, Fb, vx, vy);
+          F.set(Fb);
+          advect(S, Sb, vx, vy);
+          S.set(Sb);
+          advect(vx, vxb, vx, vy);
+          vx.set(vxb);
+          advect(vy, vyb, vx, vy);
+          vy.set(vyb);
+
+          // 2. Buoyancy: hot air rises
+          buoyancy();
+
+          // 3. Wind: background + gusts
+          updateWind();
+
+          // 4. Turbulence: small random perturbations
+          turbulence();
+
+          // 5. Velocity damping (viscous friction)
+          dampVelocity();
+
+          // 6. Combustion: fuel + heat → smoke + more heat
+          combustion();
+
+          // 7. Diffusion of temperature and smoke (smooths fields)
+          diffuse(T, Tb, DIFF_RATE, DIFF_ITERS);
+          diffuse(S, Sb, DIFF_RATE * 0.7, DIFF_ITERS);
+
+          // 8. Dissipation: heat and smoke decay over time
+          for (let idx = 0; idx < N; idx++) {
+            if (obs[idx]) continue;
+            T[idx] *= COOL_RATE;
+            // Clamp temperature to prevent negative values from floating-point drift
+            if (T[idx] < 0) T[idx] = 0;
+            S[idx] *= SMOKE_DECAY;
+            if (S[idx] < 0) S[idx] = 0;
+          }
+
+          // 9. Update ember particles
+          updateEmbers();
+        }
+
+        /* ---------- Rendering ---------- */
+        function render() {
+          // Build the pixel buffer from simulation fields
+          for (let j = 0; j < GH; j++) {
+            for (let i = 0; i < GW; i++) {
+              const idx = j * GW + i;
+              const p4 = idx << 2; // idx * 4
+
+              if (obs[idx]) {
+                // Obstacle: dark gray block
+                pix[p4] = 28;
+                pix[p4 + 1] = 28;
+                pix[p4 + 2] = 28;
+                pix[p4 + 3] = 255;
+                continue;
+              }
+
+              // Map temperature to flame colour via LUT
+              const tIdx = Math.min(255, Math.max(0, (T[idx] * 255) | 0));
+              let r = COLOR_LUT[tIdx * 3];
+              let g = COLOR_LUT[tIdx * 3 + 1];
+              let b = COLOR_LUT[tIdx * 3 + 2];
+
+              // Modulate by smoke: smoke pulls colour toward gray and darkens it
+              const smoke = Math.min(1, S[idx] * 1.3);
+              const gray = (r + g + b) / 3;
+              r = r * (1 - smoke * 0.75) + gray * smoke * 0.75;
+              g = g * (1 - smoke * 0.75) + gray * smoke * 0.75;
+              b = b * (1 - smoke * 0.75) + gray * smoke * 0.55;
+              const darken = 1 - smoke * 0.35;
+              r *= darken;
+              g *= darken;
+              b *= darken;
+
+              // Add faint ambient glow so even cold cells have a slight warm tint
+              const ambient = AMBIENT_TEMP * 60;
+              r += ambient;
+              g += ambient * 0.3;
+              b += ambient * 0.1;
+
+              // Clamp to [0, 255] and write
+              pix[p4] = r > 255 ? 255 : r | 0;
+              pix[p4 + 1] = g > 255 ? 255 : g | 0;
+              pix[p4 + 2] = b > 255 ? 255 : b | 0;
+              pix[p4 + 3] = 255;
+            }
+          }
+
+          // Draw the simulation grid to the canvas
+          ctx.putImageData(imageData, 0, 0);
+
+          // Draw embers (secondary effect) as small bright dots
+          ctx.globalCompositeOperation = "lighter";
+          for (let i = 0; i < embers.length; i++) {
+            const e = embers[i];
+            const alpha = Math.max(0, e.life / e.maxLife) * 0.85;
+            const g = (140 + alpha * 115) | 0;
+            ctx.fillStyle = "rgba(255," + g + ",0," + alpha.toFixed(3) + ")";
+            const sx = (e.x / GW) * canvas.width;
+            const sy = (e.y / GH) * canvas.height;
+            const sz = e.sz * (canvas.width / GW);
+            ctx.fillRect(sx - sz * 0.5, sy - sz * 0.5, sz, sz);
+          }
+          ctx.globalCompositeOperation = "source-over";
+        }
+
+        /* ---------- Interaction state ---------- */
+        let mouseDown = false;
+        let mouseButton = 0;
+        let mouseX = 0,
+          mouseY = 0;
+        let prevMouseX = 0,
+          prevMouseY = 0;
+        let shiftHeld = false;
+
+        /* ---------- Interaction helpers ---------- */
+        function screenToGrid(sx, sy) {
+          const rect = canvas.getBoundingClientRect();
+          return [
+            (((sx - rect.left) / rect.width) * GW) | 0,
+            (((sy - rect.top) / rect.height) * GH) | 0,
+          ];
+        }
+
+        function forEachNeighbor(gx, gy, radius, fn) {
+          for (let dj = -radius; dj <= radius; dj++) {
+            for (let di = -radius; di <= radius; di++) {
+              if (di * di + dj * dj > radius * radius) continue;
+              const ni = gx + di;
+              const nj = gy + dj;
+              if (ni < 0 || ni >= GW || nj < 0 || nj >= GH) continue;
+              fn(ni, nj);
+            }
+          }
+        }
+
+        function igniteAt(gx, gy) {
+          forEachNeighbor(gx, gy, 2, function (i, j) {
+            const idx = j * GW + i;
+            if (obs[idx]) return;
+            // Set temperature high enough to ignite (well above T_IGNITE = 0.25)
+            T[idx] = Math.max(T[idx], 0.8 + Math.random() * 0.2);
+            // Add fuel so combustion can sustain itself
+            F[idx] = Math.min(1, F[idx] + FUEL_ADD * 0.5);
+          });
+        }
+
+        function addFuelAt(gx, gy) {
+          forEachNeighbor(gx, gy, 3, function (i, j) {
+            const idx = j * GW + i;
+            if (obs[idx]) return;
+            F[idx] = Math.min(1, F[idx] + FUEL_ADD * 0.6);
+          });
+        }
+
+        function toggleObstacleAt(gx, gy) {
+          const idx = gy * GW + gx;
+          if (idx >= 0 && idx < N) {
+            obs[idx] = obs[idx] ? 0 : 1;
+            // Clear velocity and fields at obstacle
+            if (obs[idx]) {
+              vx[idx] = 0;
+              vy[idx] = 0;
+              T[idx] = 0;
+              F[idx] = 0;
+              S[idx] = 0;
+            }
+          }
+        }
+
+        function applyGust(gx, gy, dx, dy) {
+          const len = Math.sqrt(dx * dx + dy * dy) || 1;
+          const nx = dx / len;
+          const ny = dy / len;
+          forEachNeighbor(gx, gy, GUST_RAD, function (i, j) {
+            const idx = j * GW + i;
+            if (obs[idx]) return;
+            const dist = Math.sqrt((i - gx) * (i - gx) + (j - gy) * (j - gy));
+            const falloff = 1 - dist / GUST_RAD;
+            vx[idx] += nx * GUST_STR * falloff;
+            vy[idx] += ny * GUST_STR * falloff;
+          });
+        }
+
+        /* ---------- Mouse event handlers ---------- */
+        canvas.addEventListener("mousedown", function (e) {
+          e.preventDefault();
+          mouseDown = true;
+          mouseButton = e.button;
+          const [gx, gy] = screenToGrid(e.clientX, e.clientY);
+          mouseX = prevMouseX = gx;
+          mouseY = prevMouseY = gy;
+          if (e.button === 0 && shiftHeld) {
+            addFuelAt(gx, gy);
+          } else if (e.button === 0) {
+            igniteAt(gx, gy);
+          } else if (e.button === 2) {
+            toggleObstacleAt(gx, gy);
+          }
+        });
+
+        canvas.addEventListener("mousemove", function (e) {
+          const [gx, gy] = screenToGrid(e.clientX, e.clientY);
+          prevMouseX = mouseX;
+          prevMouseY = mouseY;
+          mouseX = gx;
+          mouseY = gy;
+          if (!mouseDown) return;
+          if (mouseButton === 0 && shiftHeld) {
+            addFuelAt(gx, gy);
+          } else if (mouseButton === 0) {
+            igniteAt(gx, gy);
+          } else if (mouseButton === 2) {
+            // Wind gust: direction = mouse movement delta
+            const dx = (e.clientX - prevMouseX) * 0.05;
+            const dy = (e.clientY - prevMouseY) * 0.05;
+            applyGust(gx, gy, dx, dy);
+          }
+        });
+
+        canvas.addEventListener("mouseup", function () {
+          mouseDown = false;
+        });
+        canvas.addEventListener("mouseleave", function () {
+          mouseDown = false;
+        });
+        canvas.addEventListener("contextmenu", function (e) {
+          e.preventDefault();
+        });
+
+        // Shift key state
+        window.addEventListener("keydown", function (e) {
+          if (e.key === "Shift") shiftHeld = true;
+          if (e.key === "r" || e.key === "R") initSim(); // reset
+        });
+        window.addEventListener("keyup", function (e) {
+          if (e.key === "Shift") shiftHeld = false;
+        });
+
+        // Scroll wheel: drift wind direction
+        canvas.addEventListener(
+          "wheel",
+          function (e) {
+            e.preventDefault();
+            const dir = e.deltaY > 0 ? 1 : -1;
+            windTargetX += dir * 0.08;
+            windTargetY += dir * 0.02;
+            // Clamp
+            const mag = Math.sqrt(
+              windTargetX * windTargetX + windTargetY * windTargetY,
+            );
+            if (mag > WIND_MAX) {
+              windTargetX = (windTargetX / mag) * WIND_MAX;
+              windTargetY = (windTargetY / mag) * WIND_MAX;
+            }
+          },
+          { passive: false },
+        );
+
+        // Touch support (basic)
+        canvas.addEventListener(
+          "touchstart",
+          function (e) {
+            e.preventDefault();
+            const t = e.touches[0];
+            const [gx, gy] = screenToGrid(t.clientX, t.clientY);
+            mouseX = prevMouseX = gx;
+            mouseY = prevMouseY = gy;
+            igniteAt(gx, gy);
+            mouseDown = true;
+            mouseButton = 0;
+          },
+          { passive: false },
+        );
+
+        canvas.addEventListener(
+          "touchmove",
+          function (e) {
+            e.preventDefault();
+            const t = e.touches[0];
+            const [gx, gy] = screenToGrid(t.clientX, t.clientY);
+            prevMouseX = mouseX;
+            prevMouseY = mouseY;
+            mouseX = gx;
+            mouseY = gy;
+            igniteAt(gx, gy);
+          },
+          { passive: false },
+        );
+
+        canvas.addEventListener("touchend", function () {
+          mouseDown = false;
+        });
+
+        /* ---------- Resize handling ---------- */
+        function resize() {
+          // Internal resolution stays fixed at GW×GH; CSS scales it to fill viewport
+          canvas.width = GW;
+          canvas.height = GH;
+          canvas.style.width = window.innerWidth + "px";
+          canvas.style.height = window.innerHeight + "px";
+        }
+        window.addEventListener("resize", resize);
+        resize();
+
+        /* ---------- Initialization ---------- */
+        function initSim() {
+          // Zero all fields
+          T.fill(0);
+          F.fill(0);
+          S.fill(0);
+          vx.fill(0);
+          vy.fill(0);
+          obs.fill(0);
+          embers.length = 0;
+          windX = 0;
+          windY = 0;
+          windTargetX = 0;
+          windTargetY = 0;
+
+          // Ambient temperature everywhere (prevents pure-black background)
+          for (let i = 0; i < N; i++) T[i] = AMBIENT_TEMP;
+
+          // Fuel bed: bottom ~35% of the grid with natural variation
+          const fuelTop = (GH * 0.62) | 0;
+          for (let j = fuelTop; j < GH; j++) {
+            for (let i = 0; i < GW; i++) {
+              const idx = j * GW + i;
+              const noise = Math.sin(i * 0.25) * Math.cos(j * 0.35) * 0.15;
+              F[idx] = Math.max(0, 0.45 + noise + 0.35 * Math.random());
+            }
+          }
+
+          // Scattered fuel patches at mid-height for visual interest
+          for (let k = 0; k < 6; k++) {
+            const px = (Math.random() * GW) | 0;
+            const py = (fuelTop * 0.5 + Math.random() * GH * 0.3) | 0;
+            for (let dj = -4; dj <= 4; dj++) {
+              for (let di = -4; di <= 4; di++) {
+                if (di * di + dj * dj > 16) continue;
+                const ni = px + di,
+                  nj = py + dj;
+                if (ni < 0 || ni >= GW || nj < 0 || nj >= GH) continue;
+                const idx = nj * GW + ni;
+                if (Math.random() < 0.35) {
+                  F[idx] = Math.min(1, F[idx] + 0.3 + 0.3 * Math.random());
+                }
+              }
+            }
+          }
+
+          // Ignite a patch at the center-bottom to start with an active fire
+          const cx = (GW / 2) | 0;
+          const cy = (GH * 0.72) | 0;
+          for (let dj = -4; dj <= 4; dj++) {
+            for (let di = -4; di <= 4; di++) {
+              if (di * di + dj * dj > 16) continue;
+              const ni = cx + di,
+                nj = cy + dj;
+              if (ni < 0 || ni >= GW || nj < 0 || nj >= GH) continue;
+              const idx = nj * GW + ni;
+              T[idx] = 0.85 + Math.random() * 0.15;
+            }
+          }
+        }
+
+        initSim();
+
+        /* ---------- Main loop ---------- */
+        let lastTime = 0;
+        let frameCount = 0;
+
+        function loop(timestamp) {
+          // Run 2 sub-steps for smoother advection at high frame rates
+          const dt = Math.min((timestamp - lastTime) / 16.67, 3); // normalize to ~60fps, cap at 3
+          lastTime = timestamp;
+
+          const steps = dt < 1.5 ? 1 : (dt / 1.5) | 0;
+          for (let s = 0; s < steps; s++) {
+            update();
+          }
+
+          render();
+          frameCount++;
+
+          // Fade out hints after 10 seconds
+          if (frameCount === 600) {
+            const hints = document.getElementById("hints");
+            hints.style.opacity = "0";
+          }
+
+          requestAnimationFrame(loop);
+        }
+
+        requestAnimationFrame(loop);
+      })();
+    </script>
+  </body>
+</html>
