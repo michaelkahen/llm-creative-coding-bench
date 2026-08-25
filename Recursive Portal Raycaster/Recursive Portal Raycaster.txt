@@ -1,0 +1,73 @@
+Create a single self-contained HTML file that renders an explorable first-person maze
+with linked portals using a custom Canvas 2D raycaster, using only HTML, CSS, and
+vanilla JavaScript (no WebGL, no external libraries, no CDN imports, no images or
+textures).
+
+Requirements:
+
+1. RAYCASTING ENGINE (from first principles)
+   - Implement a grid-based first-person renderer using ray casting and a DDA-style
+     wall traversal algorithm. Do not fake the scene with CSS 3D transforms,
+     pre-rendered frames, or a collection of manually drawn perspective polygons.
+   - Cast enough rays to produce a coherent full-screen view, calculate perpendicular
+     wall distance to avoid fisheye distortion, and render correctly scaled vertical
+     wall slices with distance-based shading.
+   - Generate wall, floor, ceiling, and portal visuals procedurally in code. No image
+     assets, network-loaded textures, WebGL, Three.js, or other rendering libraries.
+   - Include a small maze with recognizable rooms/corridors and collision detection
+     so the player cannot walk through ordinary walls.
+
+2. LINKED PORTALS
+   - Include at least one pair of linked portals placed on valid wall surfaces. Rays
+     that hit a portal must continue from its partner portal with position and angle
+     transformed relative to the two portal orientations.
+   - Walking into a portal must teleport the player with viewing direction and
+     forward/sideways momentum preserved consistently. Prevent immediate accidental
+     teleportation back through the destination portal.
+   - The view through a portal must show the actual connected location, not a static
+     color, minimap marker, or prerecorded imitation.
+   - Support recursive portal views to a clearly bounded depth (at least 2 portal
+     traversals where the geometry permits). Add an explicit maximum traversal depth
+     and distance limit so mutually facing portals cannot cause an infinite loop.
+
+3. CONTROLS AND VISUAL POLISH
+   - Support keyboard movement (WASD or arrow keys) and smooth turning. Optional
+     mouse-look or pointer-lock controls are rewarded but must not be required.
+   - Include a compact minimap showing walls, the player, facing direction, and
+     portal locations; the minimap must not obscure the main view.
+   - Use procedural wall patterns, colored portal rims, floor/ceiling shading, fog,
+     and subtle glow to make the environment intentional rather than a bare engine
+     demo.
+   - Include a small unobtrusive instruction overlay and a reset control.
+
+4. PERFORMANCE AND CORRECTNESS
+   - Animate with requestAnimationFrame and use delta time capped to a safe maximum.
+   - Avoid per-ray object allocation in the main render loop and bound every ray,
+     portal traversal, and collision loop.
+   - Maintain a readable frame rate at a typical desktop viewport. It is acceptable
+     to render the 3D view to a lower-resolution internal canvas and upscale it if
+     this tradeoff is explained.
+   - The scene must remain stable near walls and portal edges, without NaN values,
+     endless recursion, flickering teleports, or console errors.
+
+5. CONSTRAINTS
+   - One single .html file, valid and runnable by opening directly in a modern
+     browser.
+   - Vanilla JS/HTML/CSS only, no dependencies, network calls, images, SVG, WebGL,
+     or external assets.
+   - Code must be clean and commented enough to explain DDA traversal, fisheye
+     correction, portal coordinate transforms, and recursion limits.
+   - Resize cleanly with the browser window and keep controls usable after resizing.
+
+6. OUTPUT FORMAT
+   - Return the complete HTML file contents in a single code block.
+   - After the code, explain in 3-5 sentences: (a) how DDA finds wall intersections,
+     (b) how rays and player motion are transformed through linked portals, and
+     (c) how recursive rendering is bounded for correctness and performance.
+
+Optimize for: correctness of the portal illusion, geometric consistency, smooth
+navigation, bounded recursion, rendering performance, visual polish, and code clarity.
+
+Write the file to this folder.
+
+Do NOT look at the other files in this folder.

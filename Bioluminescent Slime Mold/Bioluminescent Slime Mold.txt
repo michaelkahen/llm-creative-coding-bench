@@ -1,0 +1,73 @@
+Create a single self-contained HTML file that simulates a bioluminescent slime mold
+forming and reorganizing transport networks between nutrient sources, using only
+HTML, CSS, and vanilla JavaScript (canvas 2D context — no WebGL, no external
+libraries, no CDN imports, no images or textures).
+
+Requirements:
+
+1. EMERGENT AGENT SYSTEM (local rules, not scripted paths)
+   - Simulate at least several thousand simple agents. Each agent has a position and
+     heading, senses a shared trail/pheromone field at forward-left, forward, and
+     forward-right sensor locations, turns toward the strongest reading, moves, and
+     deposits more trail.
+   - Implement the sensing, turning, movement, and deposition rules from first
+     principles. Agents must not be assigned paths between nutrients, use a graph
+     algorithm to draw connections, or follow hardcoded curves.
+   - Maintain the shared trail field on a 2D grid. Each frame it must diffuse locally
+     and decay so old routes fade while frequently used routes reinforce themselves.
+   - Add controlled randomness to turning or movement so the colony explores without
+     becoming pure noise. Tune the rules so branching veins and loops visibly emerge.
+
+2. NUTRIENTS, OBSTACLES, AND INTERACTIVITY
+   - Place multiple nutrient sources that attract or reinforce nearby agents. The
+     colony should gradually discover them and form persistent connections between
+     useful locations.
+   - Clicking should add a nutrient source. Provide at least one additional mode for
+     drawing repellent or impassable barriers that agents avoid and trails do not
+     diffuse through freely.
+   - When nutrients are added, removed, or blocked, the network should visibly adapt
+     over time rather than preserving a static drawing.
+   - Keep agent counts bounded and handle all nutrients being removed without crashes
+     or an irreversible dead state.
+
+3. RENDERING / VISUAL QUALITY
+   - Render the trail field as the main visible structure using a dark biological
+     palette with cyan, green, violet, or gold bioluminescent intensity mapping.
+   - Nutrient sources and barriers should be clearly distinguishable without
+     overpowering the organic network.
+   - Include subtle glow, fading, and density-dependent color so heavily reinforced
+     veins look brighter or thicker than exploratory trails. Agents may be visible as
+     tiny moving sparks, but the field must remain legible.
+   - Include a compact live readout for agent count, nutrient count, and simulation
+     state or speed.
+
+4. PERFORMANCE AND STABILITY
+   - Use requestAnimationFrame, typed arrays for the field buffers, and efficient
+     agent storage suitable for at least 5,000 agents at a smooth frame rate.
+   - Avoid creating objects or arrays inside per-agent and per-cell update loops.
+   - Keep trail values bounded, apply explicit decay, and use a grid resolution that
+     balances detailed networks with practical CPU performance.
+   - The simulation must remain coherent for at least 2 minutes without saturating
+     the entire screen into one solid color or fading permanently to black.
+
+5. CONSTRAINTS
+   - One single .html file, valid and runnable by opening directly in a modern
+     browser.
+   - Vanilla JS/HTML/CSS only, no dependencies, network calls, images, SVG, or
+     WebGL.
+   - Code must be clean and commented enough to explain sensor steering, trail
+     deposition, diffusion/decay, and obstacle handling.
+   - Must run without console errors and resize cleanly with the browser window.
+
+6. OUTPUT FORMAT
+   - Return the complete HTML file contents in a single code block.
+   - After the code, explain in 3-5 sentences: (a) how the three sensors control
+     agent steering, (b) how trail diffusion and decay produce emergent networks,
+     and (c) what performance tradeoffs were made for agent count and field size.
+
+Optimize for: genuinely emergent network formation from local rules, adaptation to
+user changes, visual coherence and beauty, performance at scale, and code clarity.
+
+Write the file to this folder.
+
+Do NOT look at the other files in this folder.

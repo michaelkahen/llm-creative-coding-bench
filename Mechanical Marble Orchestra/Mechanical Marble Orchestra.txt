@@ -1,0 +1,79 @@
+Create a single self-contained HTML file that simulates an interactive mechanical
+marble machine whose collisions generate a musical composition, using only HTML,
+CSS, and vanilla JavaScript (canvas 2D context and the Web Audio API — no external
+libraries, no CDN imports, no images, and no prerecorded audio).
+
+Requirements:
+
+1. RIGID-BODY PHYSICS (not scripted animation)
+   - Simulate multiple circular marbles with position, velocity, mass, and radius.
+     Integrate their movement under gravity using a fixed or capped timestep.
+   - Implement collision detection and impulse-based collision response from first
+     principles for marble-vs-marble and marble-vs-static-segment contacts. Include
+     positional correction so marbles do not visibly sink into ramps or gain energy
+     from persistent overlap.
+   - Include at least four types of machine component, such as ramps, pegs, bumpers,
+     seesaws, pendulums, rotating gates, funnels, or catch-and-release mechanisms.
+     At least one component must move in response to physical impacts rather than
+     following only a decorative animation.
+   - Marbles must travel through the machine because of gravity and collisions, not
+     along hardcoded paths, CSS motion paths, or predetermined timing curves.
+
+2. MUSICAL SYSTEM
+   - Use the Web Audio API to synthesize all sound in code. Do not load samples or
+     make network requests. Audio should begin only after a user gesture to comply
+     with browser autoplay rules.
+   - Assign components pitches from a coherent scale. Collision speed should affect
+     note volume and/or timbre so gentle and forceful impacts sound different.
+   - Add short envelopes and sensible voice limiting so repeated contacts do not
+     click, drone continuously, or create an unbounded number of oscillator nodes.
+   - Debounce resting contacts so a marble sitting on a surface does not trigger a
+     note every physics step. The machine should produce a varied but recognizable
+     musical pattern as its physical state evolves.
+
+3. INTERACTIVITY AND VISUALIZATION
+   - Let the user drop new marbles at the pointer and provide at least one additional
+     interaction, such as moving a ramp, toggling a gate, changing gravity, or
+     striking a bumper.
+   - Include start/pause, reset, sound on/off, and a bounded marble count. Remove or
+     recycle marbles that leave the machine so performance cannot degrade forever.
+   - Render motion trails, impact flashes, or expanding note rings as secondary
+     effects. Components should visually communicate their material or pitch without
+     requiring a large instruction panel.
+   - Include a compact live readout for marble count, active voices, and current
+     scale or tempo-like activity.
+
+4. PERFORMANCE AND STABILITY
+   - Use requestAnimationFrame for rendering and a fixed-step accumulator or capped
+     substeps for physics. Limit catch-up work after tab suspension.
+   - Use spatial partitioning or another broad-phase strategy for marble-vs-marble
+     collisions once the marble count is large enough that all-pairs checks would be
+     wasteful.
+   - Handle simultaneous contacts, fast impacts, and moving components without NaN
+     values, explosive energy gain, tunneling through every obstacle, or infinite
+     collision loops.
+   - Maintain smooth animation with at least 40 active marbles on a typical desktop
+     viewport.
+
+5. CONSTRAINTS
+   - One single .html file, valid and runnable by opening directly in a modern
+     browser.
+   - Vanilla JS/HTML/CSS only, no dependencies, network calls, images, SVG, WebGL,
+     external assets, or prerecorded audio.
+   - Code must be clean and commented enough to explain integration, collision
+     impulses, positional correction, contact debouncing, and audio envelopes.
+   - Must run without console errors and resize cleanly with the browser window.
+
+6. OUTPUT FORMAT
+   - Return the complete HTML file contents in a single code block.
+   - After the code, explain in 3-5 sentences: (a) how collision impulses and
+     positional correction work, (b) how impacts map to synthesized notes, and
+     (c) how fixed stepping, contact debouncing, and voice limits maintain stability.
+
+Optimize for: believable chained mechanical interactions, stable collision physics,
+musical coherence, satisfying audiovisual feedback, long-running performance, and
+code clarity.
+
+Write the file to this folder.
+
+Do NOT look at the other files in this folder.

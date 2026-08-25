@@ -1,0 +1,68 @@
+Create a single self-contained HTML file that simulates a hanging piece of cloth that
+folds, stretches, collides, and can be torn interactively, using only HTML, CSS, and
+vanilla JavaScript (canvas 2D context — no WebGL, no external libraries, no CDN
+imports, no images or textures).
+
+Requirements:
+
+1. CLOTH PHYSICS (constraint-based, not a visual distortion)
+   - Represent the cloth as a 2D grid of point masses with current and previous
+     positions, connected by structural constraints. Use Verlet integration or an
+     equivalent position-based dynamics method implemented from first principles.
+   - Include horizontal and vertical structural constraints plus shear constraints;
+     bending constraints are optional but rewarded. The cloth should resist
+     unrealistic collapse while remaining visibly flexible.
+   - Apply gravity, damping, and several iterative constraint-solver passes per
+     frame. Pin multiple points along the upper edge so the cloth hangs naturally.
+   - The motion must result from the simulated points and constraints — do not fake
+     folds with a sine-wave texture or CSS transforms.
+
+2. WIND, COLLISIONS, AND TEARING
+   - Apply a coherent, time-varying wind force across cloth triangles or points.
+     Wind should include smooth gusts/turbulence, not independent random impulses
+     on every point.
+   - Include at least one collision object, such as a movable circle/sphere, that
+     pushes cloth points out of penetration and causes the fabric to drape around it.
+   - Clicking and dragging should grab and pull nearby cloth points. A separate
+     gesture or mode should cut constraint links near the pointer so tears open and
+     propagate through the simulated mesh.
+   - Constraints may also break when stretched beyond a carefully tuned threshold,
+     but ordinary wind and gravity must not destroy the entire cloth immediately.
+
+3. RENDERING / VISUAL QUALITY
+   - Render the cloth as a filled mesh or dense connected surface, not only as bare
+     debug points. Missing constraints must create visible openings and torn edges.
+   - Derive per-triangle or per-cell lighting from the deformed geometry so folds
+     become brighter or darker as the cloth moves.
+   - Use an intentional color palette and subtle background/lighting treatment;
+     optional visible threads or edge highlights may reinforce the fabric effect.
+
+4. PERFORMANCE AND STABILITY
+   - Use a mesh dense enough for expressive folds (guideline: at least 35x25 points)
+     while maintaining smooth requestAnimationFrame animation.
+   - Avoid unnecessary allocations in the solver loops and use a fixed or capped
+     timestep so switching tabs or dropping frames does not make the cloth explode.
+   - Handle extreme dragging, resizing, and large tears without NaN values, runaway
+     points, console errors, or an infinite constraint loop.
+
+5. CONSTRAINTS
+   - One single .html file, valid and runnable by opening directly in a modern
+     browser.
+   - Vanilla JS/HTML/CSS only, no dependencies, network calls, images, SVG, or
+     WebGL.
+   - Code must be clean and commented enough to explain Verlet integration,
+     constraint relaxation, collision resolution, and tearing.
+   - Include a small unobtrusive instruction overlay explaining grab and cut controls.
+
+6. OUTPUT FORMAT
+   - Return the complete HTML file contents in a single code block.
+   - After the code, explain in 3-5 sentences: (a) how point positions are integrated,
+     (b) how constraints and collisions are solved, and (c) how cutting/breaking a
+     link changes the rendered and simulated mesh.
+
+Optimize for: physical believability of folds and weight, solver stability, satisfying
+mouse interaction, convincing tears, visual polish, and code clarity.
+
+Write the file to this folder.
+
+Do NOT look at the other files in this folder.

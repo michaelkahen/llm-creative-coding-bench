@@ -16,9 +16,12 @@ model-generated, self-contained HTML implementations:
 
 - **ASCII Twirl** — ASCII-art text with a pseudo-3D twirl.
 - **Advanced Water Simulation** — an interactive canvas water simulation.
+- **Bioluminescent Slime Mold** — agents that form glowing, adaptive trail networks.
 - **Digital Ecosystem** — autonomous creatures, food, and emergent behavior.
 - **Fluid Text** — particles that assemble into text.
 - **Infinite Terrain** — scrolling procedural ASCII terrain.
+- **Interactive Fire & Smoke** — grid-based combustion, airflow, and rising smoke.
+- **Tearable Cloth** — interactive constraint-based fabric physics and tearing.
 
 Open any `.html` file directly in a modern browser to try it. They are intended
 to be dependency-free, single-file experiments.
@@ -31,12 +34,11 @@ creative-coding prompt—not ranked results or controlled comparisons.
 
 ## Notes
 
-These are casual experiments. Prompts, model settings, tools, and runs can vary,
-so please don’t treat differences between outputs as scientific conclusions. If you
-have ideas for a fun prompt or model to try, feel free to open an issue or send a
-pull request.
+These are casual experiments. Prompts, model settings, tools, and runs can
+vary, so please don’t treat differences between outputs as scientific conclusions.
+If you have ideas for a fun prompt or model to try, feel free to open an issue or
+send a pull request.
 
 ## License
 
-Unless noted otherwise, use the contents of this repository under the terms of
-the repository’s license.
+This project is licensed under the [MIT License](LICENSE).

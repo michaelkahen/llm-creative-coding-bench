@@ -1,0 +1,76 @@
+Create a single self-contained HTML file that simulates an interactive pool of dark,
+reflective ferrofluid forming flowing ridges and spike-like structures around magnetic
+poles, using only HTML, CSS, and vanilla JavaScript (canvas 2D context — no WebGL,
+no external libraries, no CDN imports, no images or textures).
+
+Requirements:
+
+1. FERROFLUID-LIKE SIMULATION (not independent decorative particles)
+   - Simulate at least several thousand moving fluid particles or samples with
+     position and velocity. Their motion must combine magnetic forces, local
+     cohesion/pressure, damping, and short-range separation so the material behaves
+     as a connected mass rather than unrelated sparks.
+   - Implement magnetic poles with position, polarity, and strength. Compute a
+     coherent vector field from all active poles; attraction, repulsion, and combined
+     fields must visibly change the fluid's shape and flow.
+   - Use a uniform spatial grid or spatial hash for neighbor lookup. Do not perform
+     an unbounded all-pairs particle comparison each frame.
+   - Add a stable boundary/container response and tune forces so particles do not
+     collapse into a single point, explode offscreen, or gain velocity indefinitely.
+
+2. MAGNETIC INTERACTIVITY
+   - Include multiple draggable magnets with clearly visible polarity and field
+     strength. Moving a magnet should continuously reshape nearby fluid.
+   - Let the user add, remove, or flip the polarity of magnets. Include a bounded
+     magnet count and prevent singular forces when a pole overlaps the fluid.
+   - Provide at least one additional control, such as field strength, viscosity,
+     gravity, or particle count/preset. Parameter changes should take effect without
+     requiring a page reload.
+   - Display optional field lines or a vector-field overlay that can be toggled off;
+     it must be computed from the same field that drives the simulation.
+
+3. SURFACE RECONSTRUCTION AND RENDERING
+   - The primary result must look like a continuous glossy substance, not merely a
+     cloud of visible dots. Reconstruct a density field on a lower-resolution grid
+     and render it with thresholded metaball-style coverage, marching squares, or an
+     equivalent smooth-surface technique.
+   - Derive highlights and shadows from local density gradients and magnetic-field
+     direction to suggest a reflective black metallic surface with raised ridges.
+   - Produce spike/ridge detail aligned with strong magnetic fields. This may use
+     field-driven surface modulation, layered density contours, or short normal-aligned
+     strokes, but must respond dynamically to magnet position and strength.
+   - Use particles only as an optional secondary diagnostic or sparkle layer. Include
+     an intentional laboratory-style background and subtle reflections or glow.
+
+4. PERFORMANCE AND STABILITY
+   - Animate with requestAnimationFrame and use a capped timestep or bounded substeps.
+   - Use typed arrays or similarly efficient storage for particles and density grids,
+     avoiding per-frame allocations inside particle, neighbor, and field loops.
+   - Maintain smooth interaction with at least 4,000 particles or samples on a
+     typical desktop viewport. A lower-resolution density surface may be upscaled
+     smoothly if the performance tradeoff is explained.
+   - Remain stable for at least 2 minutes without particle loss, NaN values, runaway
+     velocities, full-screen saturation, or gradual collapse into a static clump.
+
+5. CONSTRAINTS
+   - One single .html file, valid and runnable by opening directly in a modern
+     browser.
+   - Vanilla JS/HTML/CSS only, no dependencies, network calls, images, SVG, WebGL,
+     or external assets.
+   - Code must be clean and commented enough to explain magnetic-field calculation,
+     local fluid forces, spatial partitioning, and density-based rendering.
+   - Must run without console errors and resize cleanly with the browser window.
+
+6. OUTPUT FORMAT
+   - Return the complete HTML file contents in a single code block.
+   - After the code, explain in 3-5 sentences: (a) how magnetic and local fluid
+     forces are combined, (b) how the neighbor grid avoids all-pairs work, and
+     (c) how particle density becomes a shaded continuous surface.
+
+Optimize for: convincing response to magnetic fields, connected fluid-like motion,
+distinctive ridge/spike formation, smooth interactive performance, numerical
+stability, visual polish, and code clarity.
+
+Write the file to this folder.
+
+Do NOT look at the other files in this folder.

@@ -1,0 +1,70 @@
+Create a single self-contained HTML file that simulates an interactive field of fire
+and rising smoke on a canvas using only HTML, CSS, and vanilla JavaScript (canvas 2D
+context — no WebGL, no external libraries, no CDN imports, no images or textures).
+
+Requirements:
+
+1. COMBUSTION SIMULATION (not a decorative particle fountain)
+   - Maintain a 2D simulation grid with at least separate fields for temperature,
+     fuel, and smoke density. Fire must emerge from the interaction of these fields,
+     not from drawing pre-scripted flame shapes or looping sprites.
+   - Hot cells should consume fuel, release additional heat, and generate smoke.
+     Combustion should stop naturally when local fuel is exhausted or temperature
+     falls below an ignition threshold.
+   - Implement heat/smoke transport from first principles using a stable grid update
+     such as semi-Lagrangian advection plus diffusion/dissipation, or a clearly
+     explained cellular approximation. Heat and smoke must visibly rise due to
+     buoyancy rather than simply moving upward at a fixed speed.
+   - Include small randomized variations in fuel, airflow, or ignition so the flame
+     front evolves organically and never repeats as an obvious loop.
+
+2. AIRFLOW AND INTERACTIVITY
+   - Include a wind/velocity field that influences both flames and smoke. Wind may
+     drift slowly on its own, but it must produce coherent directional motion rather
+     than independent random movement per cell.
+   - Clicking or dragging should ignite fuel at the pointer. Provide at least one
+     additional interaction, such as adding fuel, creating a gust, or placing a
+     nonflammable obstacle.
+   - Fire should spread around or be blocked by obstacles in a visually plausible
+     way, and newly ignited regions should interact with existing heat and smoke.
+
+3. RENDERING / VISUAL QUALITY
+   - Render temperature with a convincing black/red/orange/yellow/white flame
+     gradient, with smoke transitioning from warm translucent gray near the flame
+     to darker or cooler wisps above it.
+   - Use the simulated fields to shape the rendered flames; particles may be added
+     only as a secondary ember effect, not as the primary fire simulation.
+   - Include subtle glow, turbulence detail, and fading without allowing the result
+     to degrade into full-screen visual noise.
+
+4. PERFORMANCE AND STABILITY
+   - Run via requestAnimationFrame at a grid resolution dense enough to produce
+     coherent flames (guideline: at least ~100x70 cells, upscaled smoothly to fill
+     the canvas).
+   - Use typed arrays or similarly efficient storage and avoid per-frame object
+     allocation inside the grid update loops.
+   - The simulation must remain numerically stable for at least 2 minutes: values
+     should stay bounded, smoke should dissipate, and heat must not grow forever.
+
+5. CONSTRAINTS
+   - One single .html file, valid and runnable by opening directly in a modern
+     browser.
+   - Vanilla JS/HTML/CSS only, no dependencies, network calls, images, SVG, or
+     WebGL.
+   - Code must be clean and commented enough to explain combustion, buoyancy,
+     advection, and dissipation.
+   - Must run without console errors and resize cleanly with the browser window.
+
+6. OUTPUT FORMAT
+   - Return the complete HTML file contents in a single code block.
+   - After the code, explain in 3-5 sentences: (a) how combustion consumes fuel and
+     creates heat/smoke, (b) how buoyancy and wind transport the fields, and (c) how
+     the update remains stable over long runtimes.
+
+Optimize for: whether the fire looks like an evolving combustion process rather than
+a particle effect, believable smoke and wind response, numerical stability, visual
+impact, and responsive interaction.
+
+Write the file to this folder.
+
+Do NOT look at the other files in this folder.
