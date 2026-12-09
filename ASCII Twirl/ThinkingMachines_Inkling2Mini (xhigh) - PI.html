@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#050913">
+<title>mkahen — ASCII Twirl</title>
+<style>
+  :root { color-scheme: dark; --ink:#dffaff; --muted:#8096a8; }
+  * { box-sizing:border-box; }
+  html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#050913; }
+  body { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+  .frame { position:absolute; inset:0; pointer-events:none; padding:clamp(18px,4vw,52px); display:flex; flex-direction:column; justify-content:space-between; }
+  header, footer { display:flex; align-items:center; justify-content:space-between; gap:20px; color:var(--muted); font-size:10px; letter-spacing:.18em; text-transform:uppercase; }
+  .brand { color:#d5f8ff; font-weight:600; }
+  .brand::before { content:""; display:inline-block; width:6px; height:6px; margin:0 10px 1px 0; border-radius:50%; background:#63f2dd; box-shadow:0 0 12px #63f2dd; }
+  .tag { border:1px solid rgba(119,210,228,.22); padding:8px 11px; border-radius:2px; }
+  footer { align-items:flex-end; }
+  .caption { display:grid; gap:6px; }
+  .caption strong { color:#d4eff4; font-size:11px; font-weight:500; letter-spacing:.12em; }
+  .caption span { color:#718496; letter-spacing:.08em; }
+  .meter { display:flex; align-items:center; gap:8px; }
+  .meter i { display:block; width:3px; height:12px; background:#6ee4d8; box-shadow:0 0 8px #50cbbf; opacity:.8; }
+  .meter i:nth-child(2n) { height:7px; opacity:.45; }
+  .meter i:nth-child(3n) { height:16px; opacity:.65; }
+  @media (max-width:520px) { header, footer { font-size:8px; } .tag { padding:7px; } }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="ASCII characters forming the word mkahen, continuously twirling in a pseudo-3D animation"></canvas>
+<div class="frame" aria-hidden="true">
+  <header><div class="brand">Thinking Machines</div><div class="tag">Character study &nbsp; / &nbsp; 01</div></header>
+  <footer><div class="caption"><strong>MKAHEN — ASCII MOTION</strong><span>One glyph at a time · depth in every character</span></div><div class="meter"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></footer>
+</div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha:false });
+  let width = 0, height = 0, pixelRatio = 1;
+
+  // Each letter is a hand-drawn 5x7 bitmap. Lit bitmap cells become individual
+  // ASCII glyphs; no ordinary text rendering is used for the animated word.
+  const alphabet = {
+    m:['00000','11011','11111','10101','10101','10101','10101'],
+    k:['10001','10010','10100','11000','10100','10010','10001'],
+    a:['01110','10001','10001','11111','10001','10001','10001'],
+    h:['10000','10000','10110','11001','10001','10001','10001'],
+    e:['01110','10001','10000','11110','10000','10001','01110'],
+    n:['00000','10110','11001','10001','10001','10001','10001']
+  };
+  const letters = ['m','k','a','h','e','n'];
+  const wordCells = [];
+  let column = 0;
+  for (let li=0; li<letters.length; li++) {
+    const rows = alphabet[letters[li]];
+    for (let r=0; r<7; r++) for (let c=0; c<5; c++) {
+      if (rows[r][c] === '1') wordCells.push({ col:column+c, row:r, seed:(li*37+c*13+r*19)%101 });
+    }
+    column += 6;
+  }
+  const totalColumns = column - 1;
+  const stars = [];
+  let seed = 82731;
+  function random() { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; }
+  for (let i=0; i<105; i++) stars.push({ x:random(), y:random(), r:.35+random()*1.25, phase:random()*Math.PI*2 });
+  const asciiRamp = ['.',':',';','+','=','*','x','#','%','@'];
+
+  function resize() {
+    pixelRatio = Math.min(2, window.devicePixelRatio || 1);
+    width = window.innerWidth; height = window.innerHeight;
+    canvas.width = Math.round(width * pixelRatio);
+    canvas.height = Math.round(height * pixelRatio);
+    ctx.setTransform(pixelRatio,0,0,pixelRatio,0,0);
+  }
+  window.addEventListener('resize', resize, { passive:true });
+  resize();
+
+  function draw(now) {
+    const time = now * .001;
+    // A very dark translucent wash leaves a short-lived luminous afterimage.
+    ctx.fillStyle = 'rgba(5,9,19,0.30)';
+    ctx.fillRect(0,0,width,height);
+
+    const glow = ctx.createRadialGradient(width*.5,height*.49,8,width*.5,height*.49,Math.max(width,height)*.56);
+    glow.addColorStop(0,'rgba(21,72,88,.19)');
+    glow.addColorStop(.45,'rgba(12,34,53,.12)');
+    glow.addColorStop(1,'rgba(5,9,19,0)');
+    ctx.fillStyle = glow; ctx.fillRect(0,0,width,height);
+
+    // Quiet stars and fine horizontal traces give the dark field a little depth.
+    for (let i=0; i<stars.length; i++) {
+      const s=stars[i], pulse=.25+.6*(.5+.5*Math.sin(time*.7+s.phase));
+      ctx.fillStyle=`rgba(126,207,224,${pulse*.48})`;
+      ctx.fillRect(s.x*width,s.y*height,s.r,s.r);
+    }
+    ctx.strokeStyle='rgba(102,179,197,.035)'; ctx.lineWidth=1;
+    const scan=(time*8)%42;
+    for (let y=scan; y<height; y+=42) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(width,y); ctx.stroke(); }
+
+    const cellW=Math.min(18,Math.max(8.5,(width-34)/totalColumns));
+    const cellH=cellW*1.27;
+    const fontSize=cellW*.91;
+    const planeY=height*.52+cellH*3.7;
+    const centerX=width*.5, centerY=height*.5-cellH*.08;
+    const focal=Math.max(620,width*.92);
+    const angle=time*.78;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.font=`${fontSize}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+
+    // A faint reflected echo is drawn from the same projected character cells.
+    // It is clipped and faded so the reflection stays secondary to the word.
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0,planeY,width,Math.max(0,height-planeY)); ctx.clip();
+    for (let i=0; i<wordCells.length; i++) {
+      const p=wordCells[i], u=(p.col-(totalColumns-1)*.5)*cellW, v=(p.row-3)*cellH;
+      const theta=angle+.10*Math.sin(time*.9+v*.025);
+      const z=-u*Math.sin(theta)+8*Math.sin(time*1.3+u*.018+v*.03);
+      const perspective=focal/Math.max(focal*.58,focal-z);
+      const x=centerX+u*Math.cos(theta)*perspective;
+      const y=centerY+v*perspective+z*.065;
+      const mirrorY=planeY+(planeY-y)*.48;
+      const fade=Math.max(0,1-(mirrorY-planeY)/Math.max(1,height-planeY));
+      const front=.5+.5*Math.cos(theta+u*.002);
+      const glyph=asciiRamp[Math.min(9,Math.floor(1+front*5+(p.seed%3)))];
+      ctx.save(); ctx.translate(x,mirrorY); ctx.scale(Math.max(.08,Math.abs(Math.cos(theta))*perspective),.78*perspective);
+      ctx.fillStyle=`rgba(91,215,211,${.13*fade})`; ctx.fillText(glyph,0,0); ctx.restore();
+    }
+    ctx.restore();
+
+    // Pseudo-3D Y rotation is recomputed per cell. The individual character's
+    // X/Z position is rotated, projected through a focal plane, and shaded by
+    // its depth; a small row-dependent phase adds a gentle twisting torsion.
+    for (let i=0; i<wordCells.length; i++) {
+      const p=wordCells[i], u=(p.col-(totalColumns-1)*.5)*cellW, v=(p.row-3)*cellH;
+      const theta=angle+.10*Math.sin(time*.9+v*.025);
+      const wave=8*Math.sin(time*1.3+u*.018+v*.03);
+      const z=-u*Math.sin(theta)+wave;
+      const perspective=focal/Math.max(focal*.58,focal-z);
+      const x=centerX+u*Math.cos(theta)*perspective;
+      const y=centerY+v*perspective+z*.065;
+      const face=.5+.5*Math.cos(theta+u*.002);
+      const shimmer=.5+.5*Math.sin(time*1.7+p.seed*.31);
+      const hue=174+48*(1-face)+8*Math.sin(time*.35+v*.015);
+      const light=47+28*face+7*shimmer;
+      const glyphIndex=Math.max(1,Math.min(9,Math.floor(1+face*5+shimmer*2+(p.seed%2))));
+      const glyph=asciiRamp[glyphIndex];
+      const horizontalScale=Math.max(.055,Math.abs(Math.cos(theta))*perspective);
+      const color=`hsl(${hue} 88% ${light}%)`;
+      ctx.save(); ctx.translate(x,y); ctx.scale(horizontalScale,perspective);
+      ctx.shadowColor=color; ctx.shadowBlur=12+9*face;
+      ctx.fillStyle=color; ctx.fillText(glyph,0,0);
+      ctx.restore();
+    }
+
+    // A restrained baseline glow anchors the floating ASCII construction.
+    const lineY=planeY-4;
+    const lineGlow=ctx.createLinearGradient(width*.2,lineY,width*.8,lineY);
+    lineGlow.addColorStop(0,'rgba(73,211,202,0)');
+    lineGlow.addColorStop(.5,'rgba(73,211,202,.22)');
+    lineGlow.addColorStop(1,'rgba(73,211,202,0)');
+    ctx.fillStyle=lineGlow; ctx.fillRect(width*.2,lineY,width*.6,1);
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>

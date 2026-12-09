@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#050b14">
+<title>MICHAEL — Particle Study</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  body {
+    background: radial-gradient(ellipse at 50% 47%, #102537 0%, #0a1725 37%, #060d18 72%, #030710 100%);
+    color: #b8d9e2;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 40%, rgba(2, 6, 14, .32) 100%);
+  }
+  .label {
+    position: fixed; top: max(22px, env(safe-area-inset-top)); left: max(25px, env(safe-area-inset-left));
+    font-size: 10px; letter-spacing: .19em; text-transform: uppercase; color: rgba(181, 222, 229, .65);
+    line-height: 1.7; user-select: none; pointer-events: none;
+  }
+  .label strong { color: rgba(172, 255, 245, .9); font-weight: 500; }
+  .readout {
+    position: fixed; right: max(25px, env(safe-area-inset-right)); bottom: max(22px, env(safe-area-inset-bottom));
+    font-size: 9px; letter-spacing: .16em; text-transform: uppercase; color: rgba(166, 205, 217, .45);
+    user-select: none; pointer-events: none;
+  }
+  @media (max-width: 520px) {
+    .label { top: max(16px, env(safe-area-inset-top)); left: max(17px, env(safe-area-inset-left)); font-size: 9px; }
+    .readout { right: max(17px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); }
+  }
+</style>
+</head>
+<body>
+<canvas id="art" aria-label="Glowing particles forming the word MICHAEL"></canvas>
+<div class="vignette"></div>
+<div class="label"><strong>FIELD STUDY</strong> &nbsp; / &nbsp; 07<br>Move your pointer to disturb the field</div>
+<div class="readout">MICHAEL &nbsp;·&nbsp; 1,900 PARTICLES</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('art');
+  const ctx = canvas.getContext('2d', { alpha: true });
+  const PARTICLE_COUNT = 1900;
+  const STEP = 1 / 120;
+  const SPRING = 22;
+  const DAMPING = 8.6;
+  const POINTER_RADIUS = 118;
+  const particles = [];
+  let width = 1, height = 1, dpr = 1;
+  let pointerX = -10000, pointerY = -10000, pointerActive = false;
+  let centerX = 0, centerY = 0;
+  let lastFrame = 0, accumulator = 0, elapsed = 0;
+
+  // Rasterize real system-font glyphs offscreen; particle homes come only from its alpha mask.
+  function sampleTextTargets() {
+    const mask = document.createElement('canvas');
+    mask.width = Math.max(1, Math.ceil(width));
+    mask.height = Math.max(1, Math.ceil(height));
+    const mctx = mask.getContext('2d', { willReadFrequently: true });
+    mctx.clearRect(0, 0, mask.width, mask.height);
+    mctx.textAlign = 'center';
+    mctx.textBaseline = 'middle';
+    mctx.fillStyle = '#fff';
+    mctx.font = '900 100px "Arial Black", Impact, system-ui, sans-serif';
+    const referenceWidth = mctx.measureText('MICHAEL').width;
+    const fittedSize = Math.min(width * 0.79 / (referenceWidth / 100), height * 0.48);
+    mctx.font = `900 ${fittedSize}px "Arial Black", Impact, system-ui, sans-serif`;
+    mctx.fillText('MICHAEL', mask.width / 2, mask.height / 2);
+
+    const pixels = mctx.getImageData(0, 0, mask.width, mask.height).data;
+    let coords = [];
+    // Sampling every other pixel gives a dense, even pool while keeping setup light.
+    for (let y = 0; y < mask.height; y += 2) {
+      for (let x = 0; x < mask.width; x += 2) {
+        if (pixels[(y * mask.width + x) * 4 + 3] > 80) coords.push(x + 0.5, y + 0.5);
+      }
+    }
+    // Very small viewports can have fewer than 1,900 samples; read every mask pixel then.
+    if (coords.length < PARTICLE_COUNT * 2) {
+      coords = [];
+      for (let y = 0; y < mask.height; y++) {
+        for (let x = 0; x < mask.width; x++) {
+          if (pixels[(y * mask.width + x) * 4 + 3] > 80) coords.push(x + 0.5, y + 0.5);
+        }
+      }
+    }
+    return coords;
+  }
+
+  function resize() {
+    const oldWidth = width, oldHeight = height;
+    width = Math.max(1, window.innerWidth);
+    height = Math.max(1, window.innerHeight);
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    centerX = width * 0.5;
+    centerY = height * 0.5;
+
+    const coords = sampleTextTargets();
+    const count = coords.length / 2;
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const p = particles[i];
+      const pick = count ? ((Math.random() * count) | 0) * 2 : 0;
+      const tx = count ? coords[pick] : centerX;
+      const ty = count ? coords[pick + 1] : centerY;
+      if (!p) {
+        const hue = 174 + (tx / width) * 68 + (Math.random() - 0.5) * 14;
+        particles.push({
+          x: Math.random() * width,
+          y: Math.random() * height,
+          vx: (Math.random() - 0.5) * 34,
+          vy: (Math.random() - 0.5) * 34,
+          tx, ty,
+          phase: Math.random() * Math.PI * 2,
+          radius: 0.85 + Math.random() * 0.7,
+          core: `hsl(${hue} 96% ${72 + Math.random() * 12}%)`,
+          halo: `hsl(${hue} 100% 67%)`
+        });
+      } else {
+        p.x *= width / oldWidth;
+        p.y *= height / oldHeight;
+        p.vx *= width / oldWidth;
+        p.vy *= height / oldHeight;
+        p.tx = tx;
+        p.ty = ty;
+        // Refresh the subtle color gradient when the word is refitted to the viewport.
+        const hue = 174 + (tx / width) * 68;
+        p.core = `hsl(${hue} 96% 78%)`;
+        p.halo = `hsl(${hue} 100% 67%)`;
+      }
+    }
+  }
+
+  function simulate(dt) {
+    elapsed += dt;
+    const breath = 1 + Math.sin(elapsed * 0.82) * 0.003;
+    const pointerRadiusSq = POINTER_RADIUS * POINTER_RADIUS;
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const p = particles[i];
+      // A very small, slow target drift gives the formed word a living, breathing surface.
+      const homeX = centerX + (p.tx - centerX) * breath + Math.sin(elapsed * 0.73 + p.phase) * 0.65;
+      const homeY = centerY + (p.ty - centerY) * breath + Math.sin(elapsed * 0.91 + p.phase * 1.37) * 0.75;
+      let ax = SPRING * (homeX - p.x) - DAMPING * p.vx;
+      let ay = SPRING * (homeY - p.y) - DAMPING * p.vy;
+      // A soft radial force pushes nearby particles aside; the spring restores them after the cursor passes.
+      if (pointerActive) {
+        const dx = p.x - pointerX, dy = p.y - pointerY;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < pointerRadiusSq) {
+          const dist = Math.sqrt(distSq) || 0.001;
+          const falloff = 1 - dist / POINTER_RADIUS;
+          const force = 2300 * falloff * falloff;
+          ax += (distSq < 0.001 ? Math.cos(p.phase) : dx / dist) * force;
+          ay += (distSq < 0.001 ? Math.sin(p.phase) : dy / dist) * force;
+        }
+      }
+      // A tiny deterministic flutter avoids frame-dependent random jitter and keeps motion smooth.
+      ax += Math.sin(elapsed * 2.2 + p.phase * 2.1) * 0.52;
+      ay += Math.cos(elapsed * 1.8 + p.phase * 1.6) * 0.52;
+      p.vx += ax * dt;
+      p.vy += ay * dt;
+      const speedSq = p.vx * p.vx + p.vy * p.vy;
+      if (speedSq > 1100 * 1100) {
+        const scale = 1100 / Math.sqrt(speedSq);
+        p.vx *= scale;
+        p.vy *= scale;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+    }
+  }
+
+  function render() {
+    ctx.clearRect(0, 0, width, height);
+    ctx.globalCompositeOperation = 'lighter';
+    // First pass is a restrained colored halo; the small cores preserve crisp letterforms.
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const p = particles[i];
+      ctx.globalAlpha = 0.105;
+      ctx.fillStyle = p.halo;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const p = particles[i];
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = p.core;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function frame(now) {
+    if (!lastFrame) lastFrame = now;
+    const frameTime = Math.min((now - lastFrame) / 1000, 0.05);
+    lastFrame = now;
+    accumulator = Math.min(accumulator + frameTime, 0.05);
+    while (accumulator >= STEP) {
+      simulate(STEP);
+      accumulator -= STEP;
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  function movePointer(event) {
+    const rect = canvas.getBoundingClientRect();
+    pointerX = event.clientX - rect.left;
+    pointerY = event.clientY - rect.top;
+    pointerActive = true;
+  }
+  canvas.addEventListener('pointermove', movePointer, { passive: true });
+  canvas.addEventListener('pointerleave', () => { pointerActive = false; }, { passive: true });
+  window.addEventListener('resize', resize, { passive: true });
+
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fieldnotes — Digital Ecosystem</title>
+<style>
+  :root { color-scheme: dark; --ink:#edf4e9; --muted:#91a69d; --line:rgba(191,222,201,.13); }
+  * { box-sizing:border-box; }
+  html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#07110f; color:var(--ink); font-family: ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  body { min-height:420px; }
+  canvas { display:block; width:100%; height:100%; cursor:crosshair; }
+  .topbar { position:fixed; z-index:2; inset:22px 24px auto 24px; display:flex; align-items:flex-start; justify-content:space-between; pointer-events:none; }
+  .brand { display:flex; gap:12px; align-items:center; }
+  .mark { display:grid; place-items:center; width:34px; height:34px; border:1px solid rgba(182,237,186,.35); border-radius:50%; color:#b9f2ba; font-size:17px; box-shadow:0 0 22px rgba(119,232,150,.13); }
+  .eyebrow { color:#a4c5ae; font:600 10px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.19em; text-transform:uppercase; }
+  h1 { margin:3px 0 0; font-size:15px; line-height:1.2; font-weight:540; letter-spacing:.015em; }
+  .readout { padding:10px 13px; border:1px solid var(--line); border-radius:12px; background:rgba(7,19,17,.7); backdrop-filter:blur(12px); color:#bfd1c5; font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; text-align:right; }
+  .readout b { color:#eff7ec; font-weight:600; }
+  .panel { position:fixed; z-index:2; left:24px; bottom:22px; width:min(286px,calc(100vw - 48px)); padding:14px; border:1px solid var(--line); border-radius:14px; background:rgba(7,18,16,.8); backdrop-filter:blur(14px); }
+  .panel-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+  .panel-title { color:#aac1b2; font:600 10px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.16em; text-transform:uppercase; }
+  .live { display:flex; align-items:center; gap:6px; color:#b1c2b6; font-size:10px; }
+  .live i { width:6px; height:6px; border-radius:50%; background:#a4f0a9; box-shadow:0 0 9px #71ef8c; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
+  .stat { border:1px solid rgba(191,222,201,.08); border-radius:9px; padding:8px 9px; background:rgba(255,255,255,.018); }
+  .stat small { display:block; color:#82988e; font:9px ui-monospace,SFMono-Regular,Menlo,monospace; text-transform:uppercase; letter-spacing:.1em; }
+  .stat strong { display:block; margin-top:3px; color:#e2eee3; font:500 17px ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .buttons { display:flex; gap:7px; }
+  button { flex:1; border:1px solid rgba(190,224,198,.15); border-radius:8px; padding:8px 9px; background:rgba(170,220,177,.06); color:#d6e5d7; font:11px ui-sans-serif,system-ui,sans-serif; cursor:pointer; transition:background .18s,border-color .18s; }
+  button:hover { background:rgba(170,220,177,.13); border-color:rgba(190,224,198,.3); }
+  button.primary { color:#0c1b13; background:#b5e8b1; border-color:#b5e8b1; font-weight:650; }
+  button.primary:hover { background:#d0f5c8; }
+  .hint { margin:10px 1px 0; color:#81948a; font-size:10px; line-height:1.45; }
+  .legend { position:fixed; z-index:2; right:24px; bottom:24px; display:flex; gap:12px; color:#8ea298; font:10px ui-monospace,SFMono-Regular,Menlo,monospace; pointer-events:none; }
+  .legend span { display:flex; align-items:center; gap:6px; }
+  .legend i { display:block; width:6px; height:6px; border-radius:50%; background:#91f2a8; box-shadow:0 0 8px #65d787; }
+  .legend .orange { background:#ffd27e; box-shadow:0 0 8px #ffad63; }
+  .toast { position:fixed; z-index:3; top:90px; left:50%; transform:translate(-50%,-8px); opacity:0; padding:8px 12px; border:1px solid var(--line); border-radius:10px; color:#d9e7db; background:rgba(8,20,17,.88); font-size:11px; pointer-events:none; transition:opacity .2s,transform .2s; }
+  .toast.show { opacity:1; transform:translate(-50%,0); }
+  @media(max-width:600px) { .topbar { inset:14px 14px auto; } .panel { left:14px; bottom:14px; } .legend { right:14px; bottom:18px; font-size:9px; gap:8px; } .readout { padding:7px 9px; font-size:9px; } .brand .eyebrow { font-size:9px; } h1 { font-size:13px; } }
+</style>
+</head>
+<body>
+<canvas id="world" aria-label="Animated digital ecosystem"></canvas>
+<header class="topbar">
+  <div class="brand"><div class="mark">✳</div><div><div class="eyebrow">Living systems · 01</div><h1>Fieldnotes / Digital Ecosystem</h1></div></div>
+  <div class="readout">SIMULATION <b id="clock">00:00</b><br>GENERATION <b id="generation">01</b></div>
+</header>
+<section class="panel" aria-label="Ecosystem controls and statistics">
+  <div class="panel-head"><div class="panel-title">Colony telemetry</div><div class="live"><i></i><span id="state">evolving</span></div></div>
+  <div class="stats">
+    <div class="stat"><small>Population</small><strong id="population">—</strong></div>
+    <div class="stat"><small>Food supply</small><strong id="food">—</strong></div>
+    <div class="stat"><small>Mean speed</small><strong id="speed">—</strong></div>
+    <div class="stat"><small>Mean energy</small><strong id="energy">—</strong></div>
+  </div>
+  <div class="buttons"><button class="primary" id="pause">Pause</button><button id="reset">Reset field</button></div>
+  <p class="hint">Click anywhere in the field to seed a small food patch. Faster, larger survivors pass slightly altered traits to their young.</p>
+</section>
+<div class="legend"><span><i></i>forager</span><span><i class="orange"></i>predator</span></div>
+<div class="toast" id="toast">Food patch seeded</div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('world');
+  const ctx = canvas.getContext('2d', { alpha:false });
+  const $ = id => document.getElementById(id);
+  const MAX_POPULATION = 150;
+  const MAX_FOOD = 170;
+  const INITIAL_POPULATION = 88;
+  const START_FOOD = 88;
+  let width = 1, height = 1, dpr = 1;
+  let agents = [], foods = [];
+  let paused = false, simTime = 0, foodClock = 0, statClock = 0, toastClock = 0;
+  let generationTop = 1;
+  let lastFrame = 0;
+  let toastTimer = 0;
+  let stars = [];
+  let randomSeed = 0x9e3779b9;
+
+  // Small seeded RNG makes reset layouts reproducible while births keep evolving.
+  function rand() {
+    randomSeed ^= randomSeed << 13; randomSeed ^= randomSeed >>> 17; randomSeed ^= randomSeed << 5;
+    return (randomSeed >>> 0) / 4294967296;
+  }
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  function limit(x, y, max) {
+    const n = Math.hypot(x, y);
+    if (n > max && n > 0) return [x * max / n, y * max / n];
+    return [x, y];
+  }
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    width = Math.max(1, rect.width); height = Math.max(1, rect.height);
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    stars.length = 0;
+    const count = Math.floor(width * height / 10500);
+    for (let i = 0; i < count; i++) stars.push({ x:rand()*width, y:rand()*height, r:.35+rand()*.75, a:.12+rand()*.3 });
+    for (const a of agents) { a.x = clamp(a.x, 14, Math.max(14,width-14)); a.y = clamp(a.y, 14, Math.max(14,height-14)); }
+  }
+
+  function makeGenome(parent) {
+    // Each trait is inherited and independently mutated; clamping keeps lineages viable.
+    const mutate = (value, amount, min, max) => clamp(value * (1 + (rand()*2-1)*amount) + (rand()-.5)*amount*value*.35, min, max);
+    if (!parent) return {
+      maxSpeed: 29 + rand()*27, sense: 105 + rand()*105, size: 3.0 + rand()*2.3,
+      maxForce: .95 + rand()*.75, metabolism: .72 + rand()*.43, hue: 112 + rand()*78
+    };
+    return {
+      maxSpeed: mutate(parent.maxSpeed,.17,22,72), sense: mutate(parent.sense,.18,75,250),
+      size: mutate(parent.size,.13,2.5,7.1), maxForce: mutate(parent.maxForce,.16,.65,2.1),
+      metabolism: mutate(parent.metabolism,.14,.62,1.55), hue: clamp(parent.hue+(rand()-.5)*16,95,202)
+    };
+  }
+  function makeAgent(x, y, parent, initial=false) {
+    const genome = makeGenome(parent && parent.genome);
+    const angle = rand()*Math.PI*2;
+    const initialEnergy = initial ? 74 + rand()*45 : 48 + rand()*16;
+    const generation = parent ? parent.generation + 1 : 1;
+    generationTop = Math.max(generationTop, generation);
+    return {
+      x, y, vx:Math.cos(angle)*(3+rand()*5), vy:Math.sin(angle)*(3+rand()*5),
+      genome, energy:initialEnergy, age:0, lifespan:165+rand()*105,
+      generation, wander:(rand()*2-1)*Math.PI, wanderClock:rand(), dead:false,
+      flash:0, cooldown:0
+    };
+  }
+  function addFood(x, y, amount=1) {
+    for (let i=0; i<amount && foods.length<MAX_FOOD; i++) {
+      const ang=rand()*Math.PI*2, radius=amount>1 ? rand()*30 : 0;
+      foods.push({ x:clamp(x+Math.cos(ang)*radius,8,width-8), y:clamp(y+Math.sin(ang)*radius,8,height-8),
+        phase:rand()*Math.PI*2, value:38+rand()*17, age:0, life:150+rand()*100 });
+    }
+  }
+  function reset() {
+    randomSeed = 0x9e3779b9; agents.length=0; foods.length=0;
+    simTime=0; foodClock=0; statClock=0; generationTop=1;
+    for (let i=0;i<START_FOOD;i++) addFood(18+rand()*Math.max(1,width-36), 18+rand()*Math.max(1,height-36));
+    for (let i=0;i<INITIAL_POPULATION;i++) agents.push(makeAgent(width*(.18+rand()*.64),height*(.16+rand()*.68),null,true));
+    updateStats();
+  }
+
+  // Steering uses desired velocity minus current velocity, capped by genome maxForce.
+  function steering(a, dx, dy, speed) {
+    const n=Math.hypot(dx,dy);
+    if (n < .001) return [0,0];
+    const desiredX=dx/n*speed, desiredY=dy/n*speed;
+    return limit(desiredX-a.vx, desiredY-a.vy, a.genome.maxForce);
+  }
+  function step(dt) {
+    simTime += dt;
+    foodClock += dt;
+    // Food replenishment is rate-limited and bounded; occasional clusters add spatial variety.
+    while (foodClock >= .4) {
+      foodClock -= .4;
+      if (foods.length < MAX_FOOD) {
+        const cluster = rand() < .18 ? 3 : 1;
+        addFood(14+rand()*Math.max(1,width-28), 14+rand()*Math.max(1,height-28), cluster);
+      }
+    }
+
+    for (let i=0;i<foods.length;i++) {
+      const f=foods[i]; f.age += dt; f.phase += dt*1.3;
+      if (f.age > f.life) f.value *= Math.exp(-dt*.16);
+    }
+    for (let i=foods.length-1;i>=0;i--) if (foods[i].age > foods[i].life && foods[i].value < 8) foods.splice(i,1);
+
+    for (let i=0;i<agents.length;i++) {
+      const a=agents[i]; if (a.dead) continue;
+      const g=a.genome;
+      a.age+=dt; a.flash=Math.max(0,a.flash-dt*2.8); a.cooldown=Math.max(0,a.cooldown-dt);
+      // Find the nearest meal and the nearest substantially larger potential predator.
+      let meal=null, mealD2=Infinity, threat=null, threatD2=Infinity;
+      for (let j=0;j<foods.length;j++) {
+        const f=foods[j], dx=f.x-a.x, dy=f.y-a.y, d2=dx*dx+dy*dy;
+        if (d2<mealD2) { mealD2=d2; meal=f; }
+      }
+      let separationX=0, separationY=0, separationN=0;
+      for (let j=0;j<agents.length;j++) {
+        if (i===j) continue;
+        const b=agents[j]; if (b.dead) continue;
+        const dx=b.x-a.x, dy=b.y-a.y, d2=dx*dx+dy*dy;
+        const near=(g.size+b.genome.size)*2.25;
+        if (d2>0 && d2<near*near) { separationX-=dx/d2; separationY-=dy/d2; separationN++; }
+        if (b.genome.size > g.size*1.32 && d2<threatD2) { threatD2=d2; threat=b; }
+      }
+
+      a.wanderClock -= dt;
+      if (a.wanderClock<=0) { a.wander += (rand()-.5)*1.5; a.wanderClock=.25+rand()*.55; }
+      const energyFactor=a.energy<22 ? .66 : a.energy<45 ? .83 : 1;
+      const maxSpeed=g.maxSpeed*energyFactor;
+      // The current heading is the basis for a gently changing wander direction.
+      const heading=Math.atan2(a.vy,a.vx);
+      const wx=Math.cos(heading+a.wander), wy=Math.sin(heading+a.wander);
+      let ax=0, ay=0;
+      if (meal && mealD2 < g.sense*g.sense*2.25) {
+        const seek=steering(a,meal.x-a.x,meal.y-a.y,maxSpeed);
+        const reach=Math.sqrt(mealD2);
+        const weight=reach>g.sense ? .35 : 1;
+        ax+=seek[0]*weight; ay+=seek[1]*weight;
+      }
+      const wander=steering(a,wx,wy,maxSpeed);
+      ax+=wander[0]*.17; ay+=wander[1]*.17;
+      if (threat && threatD2 < g.sense*g.sense*.85) {
+        const flee=steering(a,a.x-threat.x,a.y-threat.y,maxSpeed*1.18);
+        const proximity=1-Math.sqrt(threatD2)/(g.sense*.92);
+        ax+=flee[0]*(1.35+Math.max(0,proximity)*.9); ay+=flee[1]*(1.35+Math.max(0,proximity)*.9);
+      }
+      if (separationN) {
+        const sep=steering(a,separationX,separationY,maxSpeed);
+        ax+=sep[0]*.42; ay+=sep[1]*.42;
+      }
+      [ax,ay]=limit(ax,ay,g.maxForce*2.3);
+      a.vx+=ax*dt; a.vy+=ay*dt;
+      const velocity=Math.hypot(a.vx,a.vy);
+      if (velocity>maxSpeed) { a.vx=a.vx/velocity*maxSpeed; a.vy=a.vy/velocity*maxSpeed; }
+      a.x+=a.vx*dt; a.y+=a.vy*dt;
+      // Soft reflective margins prevent boundary pileups without teleporting creatures.
+      const margin=g.size+4;
+      if (a.x<margin) { a.x=margin; a.vx=Math.abs(a.vx)*.76; }
+      else if (a.x>width-margin) { a.x=width-margin; a.vx=-Math.abs(a.vx)*.76; }
+      if (a.y<margin) { a.y=margin; a.vy=Math.abs(a.vy)*.76; }
+      else if (a.y>height-margin) { a.y=height-margin; a.vy=-Math.abs(a.vy)*.76; }
+      // Energy expenditure depends on genome, body scale, and movement; it can never go negative.
+      const effort=.72 + g.metabolism*.42 + g.size*.055 + velocity*.008;
+      a.energy=Math.max(0,a.energy-effort*dt);
+      if (a.energy<=0 || a.age>a.lifespan) { a.dead=true; continue; }
+
+      if (meal && mealD2 < (g.size+5)*(g.size+5)) {
+        const index=foods.indexOf(meal);
+        if (index!==-1) { a.energy=Math.min(190,a.energy+meal.value); a.flash=1; foods.splice(index,1); }
+      }
+      // Reproduction costs a substantial fraction of stored energy and is population-bounded.
+      if (a.energy>158 && agents.length<MAX_POPULATION && a.cooldown<=0) {
+        a.energy-=78; a.cooldown=5.5;
+        const angle=rand()*Math.PI*2, radius=g.size*3+3;
+        agents.push(makeAgent(clamp(a.x+Math.cos(angle)*radius,12,width-12),
+          clamp(a.y+Math.sin(angle)*radius,12,height-12),a));
+      }
+    }
+
+    // Size-based predation resolves on physical contact. A victim is removed once, and
+    // its energy reward is capped, avoiding contact-loop energy exploits.
+    for (let i=0;i<agents.length;i++) {
+      const hunter=agents[i]; if (hunter.dead) continue;
+      for (let j=i+1;j<agents.length;j++) {
+        const other=agents[j]; if (other.dead) continue;
+        let predator, prey;
+        if (hunter.genome.size>other.genome.size*1.36) { predator=hunter; prey=other; }
+        else if (other.genome.size>hunter.genome.size*1.36) { predator=other; prey=hunter; }
+        else continue;
+        const dx=predator.x-prey.x, dy=predator.y-prey.y, reach=predator.genome.size+prey.genome.size*.62;
+        if (dx*dx+dy*dy<reach*reach) {
+          prey.dead=true; predator.energy=Math.min(190,predator.energy+Math.min(48,prey.energy*.62+13)); predator.flash=1;
+        }
+      }
+    }
+    for (let i=agents.length-1;i>=0;i--) if (agents[i].dead) agents.splice(i,1);
+    // Extinction is recoverable: seed a small founder group after a short quiet interval.
+    if (agents.length===0 && simTime>0) {
+      if (!extinctionClock) extinctionClock=0;
+      extinctionClock+=dt;
+      if (extinctionClock>2.4) {
+        extinctionClock=0;
+        for (let i=0;i<16;i++) agents.push(makeAgent(width*(.2+rand()*.6),height*(.2+rand()*.6),null,true));
+      }
+    } else extinctionClock=0;
+  }
+  let extinctionClock=0;
+
+  function draw() {
+    ctx.fillStyle='#07110f'; ctx.fillRect(0,0,width,height);
+    // Low-contrast ambient pools keep the field atmospheric without obscuring motion.
+    const glow=ctx.createRadialGradient(width*.52,height*.48,0,width*.52,height*.48,Math.max(width,height)*.78);
+    glow.addColorStop(0,'rgba(25,57,42,.26)'); glow.addColorStop(.56,'rgba(12,34,27,.12)'); glow.addColorStop(1,'rgba(4,11,10,0)');
+    ctx.fillStyle=glow; ctx.fillRect(0,0,width,height);
+    ctx.strokeStyle='rgba(172,212,178,.025)'; ctx.lineWidth=1;
+    const grid=52, offX=(simTime*3)%grid, offY=(simTime*1.5)%grid;
+    ctx.beginPath();
+    for (let x=-offX;x<width;x+=grid) { ctx.moveTo(x,0); ctx.lineTo(x,height); }
+    for (let y=-offY;y<height;y+=grid) { ctx.moveTo(0,y); ctx.lineTo(width,y); }
+    ctx.stroke();
+    for (let i=0;i<stars.length;i++) {
+      const s=stars[i]; ctx.globalAlpha=s.a*(.75+.25*Math.sin(simTime*.7+i));
+      ctx.fillStyle='#b8e4c4'; ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha=1;
+
+    for (let i=0;i<foods.length;i++) {
+      const f=foods[i], pulse=1+Math.sin(f.phase)*.18, radius=1.35*pulse;
+      ctx.fillStyle='rgba(188,246,145,.09)'; ctx.beginPath(); ctx.arc(f.x,f.y,radius*5,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle='#baf39c'; ctx.beginPath(); ctx.arc(f.x,f.y,radius,0,Math.PI*2); ctx.fill();
+    }
+    for (let i=0;i<agents.length;i++) {
+      const a=agents[i], g=a.genome, speed=Math.hypot(a.vx,a.vy), heading=Math.atan2(a.vy,a.vx);
+      const isPredator=g.size>5.6;
+      const hue=isPredator?34:g.hue;
+      const saturation=isPredator?91:62+Math.min(22,g.maxSpeed*.32);
+      const light=clamp(48+a.energy*.12,47,70);
+      const radius=g.size*(.72+Math.min(.25,speed/g.maxSpeed*.2));
+      if (a.flash>0) {
+        ctx.globalAlpha=a.flash*.28; ctx.fillStyle=isPredator?'#ffc879':'#b6ffd0';
+        ctx.beginPath(); ctx.arc(a.x,a.y,radius*3.4,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1;
+      }
+      // Minimal motion filament hints at heading while keeping the population legible.
+      ctx.strokeStyle=`hsla(${hue},${saturation}%,${light}%,.2)`; ctx.lineWidth=.75;
+      ctx.beginPath(); ctx.moveTo(a.x-a.vx*.16,a.y-a.vy*.16); ctx.lineTo(a.x-a.vx*.45,a.y-a.vy*.45); ctx.stroke();
+      ctx.save(); ctx.translate(a.x,a.y); ctx.rotate(heading);
+      ctx.fillStyle=`hsl(${hue} ${saturation}% ${light}%)`;
+      ctx.beginPath(); ctx.moveTo(radius*1.55,0); ctx.lineTo(-radius,-radius*.73); ctx.lineTo(-radius*.58,0); ctx.lineTo(-radius,radius*.73); ctx.closePath(); ctx.fill();
+      ctx.fillStyle=isPredator?'rgba(41,25,11,.9)':'rgba(8,31,19,.88)';
+      ctx.beginPath(); ctx.arc(radius*.35,0,Math.max(.7,radius*.23),0,Math.PI*2); ctx.fill();
+      ctx.restore();
+      if (a.energy<35) {
+        ctx.strokeStyle='rgba(255,188,119,.38)'; ctx.lineWidth=.8;
+        ctx.beginPath(); ctx.arc(a.x,a.y,radius+2,0,Math.PI*2*(a.energy/35)); ctx.stroke();
+      }
+    }
+    // Soft field vignette.
+    const vignette=ctx.createRadialGradient(width/2,height/2,Math.min(width,height)*.24,width/2,height/2,Math.max(width,height)*.73);
+    vignette.addColorStop(0,'rgba(0,0,0,0)'); vignette.addColorStop(1,'rgba(0,0,0,.4)');
+    ctx.fillStyle=vignette; ctx.fillRect(0,0,width,height);
+  }
+  function updateStats() {
+    let speed=0, energy=0;
+    for (let i=0;i<agents.length;i++) { const a=agents[i]; speed+=Math.hypot(a.vx,a.vy); energy+=a.energy; }
+    const count=Math.max(1,agents.length);
+    $('population').textContent=String(agents.length).padStart(3,'0');
+    $('food').textContent=String(foods.length).padStart(3,'0');
+    $('speed').textContent=agents.length ? (speed/count).toFixed(1)+' px/s' : '—';
+    $('energy').textContent=agents.length ? Math.round(energy/count)+' / 190' : '—';
+    $('generation').textContent=String(generationTop).padStart(2,'0');
+    const seconds=Math.floor(simTime), mins=Math.floor(seconds/60);
+    $('clock').textContent=String(mins).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
+    $('state').textContent=paused?'paused':agents.length===0?'re-seeding':agents.length>=MAX_POPULATION?'capacity':'evolving';
+  }
+  function frame(now) {
+    if (!lastFrame) lastFrame=now;
+    const dt=Math.min(.04,Math.max(0,(now-lastFrame)/1000)); lastFrame=now;
+    if (!paused && dt>0) {
+      // Two bounded slices improve contact and steering responsiveness after a frame delay.
+      const slices=Math.max(1,Math.ceil(dt/.02)), sub=dt/slices;
+      for (let i=0;i<slices;i++) step(sub);
+      statClock+=dt;
+    }
+    draw();
+    if (statClock>.18 || paused) { updateStats(); statClock=0; }
+    if (toastTimer>0) { toastTimer-=dt; if (toastTimer<=0) $('toast').classList.remove('show'); }
+    requestAnimationFrame(frame);
+  }
+
+  canvas.addEventListener('pointerdown', event => {
+    const rect=canvas.getBoundingClientRect();
+    addFood(event.clientX-rect.left,event.clientY-rect.top,7);
+    const toast=$('toast'); toast.classList.add('show'); toastTimer=1.3;
+  });
+  $('pause').addEventListener('click', () => {
+    paused=!paused; $('pause').textContent=paused?'Resume':'Pause'; $('pause').classList.toggle('primary',!paused);
+    $('state').textContent=paused?'paused':'evolving';
+  });
+  $('reset').addEventListener('click', () => { paused=false; $('pause').textContent='Pause'; $('pause').classList.add('primary'); reset(); });
+  window.addEventListener('resize',resize);
+  resize(); reset(); requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

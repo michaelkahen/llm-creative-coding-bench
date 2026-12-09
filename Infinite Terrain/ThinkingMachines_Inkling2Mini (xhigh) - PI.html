@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infinite Terrain — ASCII Flight</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #07101d; }
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+  canvas { position: fixed; inset: 0; display: block; width: 100%; height: 100%; }
+  .hud {
+    position: fixed; z-index: 1; left: clamp(12px, 2.2vw, 30px); top: clamp(12px, 2.5vh, 26px);
+    padding: 11px 14px; color: #d6e8ef; background: rgba(5, 12, 22, .62);
+    border: 1px solid rgba(142, 201, 211, .28); border-left: 2px solid #67d4c3;
+    box-shadow: 0 8px 30px rgba(0,0,0,.17); backdrop-filter: blur(5px);
+    pointer-events: none; text-shadow: 0 1px 8px rgba(0,0,0,.7);
+  }
+  .title { margin: 0 0 5px; font-size: 11px; letter-spacing: .19em; font-weight: 700; }
+  .subtitle { margin: 0; color: #93b5c0; font-size: 9px; letter-spacing: .08em; }
+  .readout {
+    position: fixed; z-index: 1; right: clamp(12px, 2.2vw, 30px); bottom: clamp(12px, 2.5vh, 26px);
+    color: rgba(202, 224, 230, .78); font-size: 9px; letter-spacing: .12em;
+    padding: 7px 10px; background: rgba(5, 12, 22, .46); border: 1px solid rgba(142, 201, 211, .18);
+    pointer-events: none;
+  }
+  @media (max-width: 520px) { .subtitle { max-width: 220px; line-height: 1.5; } }
+</style>
+</head>
+<body>
+<canvas id="landscape" aria-label="Continuously scrolling ASCII landscape"></canvas>
+<header class="hud">
+  <h1 class="title">FIELD NOTES / 07</h1>
+  <p class="subtitle">ASCII TERRAIN · CONTINUOUS NOISE-SPACE</p>
+</header>
+<div class="readout" id="readout">GENERATING HORIZON · DAY CYCLE</div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('landscape');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const readout = document.getElementById('readout');
+  const densityRamp = ' .,:;-=+*#%@';
+  let width = 0, height = 0, dpr = 1, columns = 0, rows = 0;
+  let cellWidth = 0, cellHeight = 0, fontSize = 12;
+  let farLine, middleLine, frontLine, shoreLine;
+  let previousFrame = 0, elapsed = 0, lastReadout = 0;
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const smooth = v => v * v * (3 - 2 * v);
+
+  // A deterministic integer lattice hash feeds the value-noise interpolator.
+  // Its 32-bit wraparound is many billions of terrain lattice points away.
+  function hash2(ix, iy, seed) {
+    let h = Math.imul(ix | 0, 374761393) ^ Math.imul(iy | 0, 668265263) ^ Math.imul(seed | 0, 2246822519);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+  }
+  function hash1(ix, seed) { return hash2(ix, 0, seed); }
+
+  // Smoothstep interpolation between deterministic random values at lattice points.
+  function valueNoise1(x, seed) {
+    const i = Math.floor(x), f = smooth(x - Math.floor(x));
+    const a = hash1(i, seed), b = hash1(i + 1, seed);
+    return a + (b - a) * f;
+  }
+  function valueNoise2(x, y, seed) {
+    const ix = Math.floor(x), iy = Math.floor(y);
+    const fx = smooth(x - ix), fy = smooth(y - iy);
+    const a = hash2(ix, iy, seed), b = hash2(ix + 1, iy, seed);
+    const c = hash2(ix, iy + 1, seed), d = hash2(ix + 1, iy + 1, seed);
+    const top = a + (b - a) * fx, bottom = c + (d - c) * fx;
+    return top + (bottom - top) * fy;
+  }
+  function fbm1(x, seed) {
+    let total = 0, amplitude = 0.56, frequency = 1, weight = 0;
+    for (let octave = 0; octave < 4; octave++) {
+      total += valueNoise1(x * frequency, seed + octave * 97) * amplitude;
+      weight += amplitude; amplitude *= 0.5; frequency *= 2.03;
+    }
+    return total / weight;
+  }
+  function fbm2(x, y, seed) {
+    let total = 0, amplitude = 0.58, frequency = 1, weight = 0;
+    for (let octave = 0; octave < 3; octave++) {
+      total += valueNoise2(x * frequency, y * frequency, seed + octave * 131) * amplitude;
+      weight += amplitude; amplitude *= 0.48; frequency *= 2.04;
+    }
+    return total / weight;
+  }
+
+  function colorMix(night, day, daylight) {
+    const r = Math.round(night[0] + (day[0] - night[0]) * daylight);
+    const g = Math.round(night[1] + (day[1] - night[1]) * daylight);
+    const b = Math.round(night[2] + (day[2] - night[2]) * daylight);
+    return `rgb(${r},${g},${b})`;
+  }
+  function resize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    canvas.width = Math.max(1, Math.floor(width * dpr));
+    canvas.height = Math.max(1, Math.floor(height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Keep cells near a readable monospace aspect while enforcing the requested grid minimum.
+    const preferredCell = Math.min(18, height / 30, width / (60 * 0.62));
+    const cellTarget = Math.max(6, preferredCell);
+    columns = Math.max(60, Math.floor(width / (cellTarget * 0.62)));
+    rows = Math.max(30, Math.floor(height / cellTarget));
+    cellWidth = width / columns;
+    cellHeight = height / rows;
+    fontSize = Math.min(cellHeight * 1.08, cellWidth / 0.60);
+    ctx.font = `${fontSize}px "Courier New", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    farLine = new Float32Array(columns);
+    middleLine = new Float32Array(columns);
+    frontLine = new Float32Array(columns);
+    shoreLine = new Float32Array(columns);
+  }
+  window.addEventListener('resize', resize, { passive: true });
+  resize();
+
+  function glyphFor(value) {
+    const index = Math.floor(clamp(value, 0, 0.9999) * densityRamp.length);
+    return densityRamp[index];
+  }
+  function drawGlyph(glyph, col, row, color) {
+    if (glyph === ' ') return;
+    ctx.fillStyle = color;
+    ctx.fillText(glyph, col * cellWidth + cellWidth * 0.5, row * cellHeight + cellHeight * 0.52);
+  }
+
+  function render(time) {
+    const daylight = 0.5 - 0.5 * Math.cos(time * 0.045 - 1.05);
+    const scroll = time * 5.4;
+    const farColor = colorMix([37, 57, 96], [91, 112, 135], daylight);
+    const middleColor = colorMix([36, 87, 102], [79, 137, 122], daylight);
+    const foregroundColor = colorMix([34, 97, 80], [73, 137, 89], daylight);
+    const waterColor = colorMix([58, 132, 177], [76, 165, 177], daylight);
+    const waterGlint = colorMix([112, 190, 219], [205, 230, 209], daylight);
+    const cloudColor = colorMix([77, 106, 151], [210, 227, 226], daylight);
+    const starColor = colorMix([169, 200, 230], [255, 239, 190], daylight);
+
+    const sky = ctx.createLinearGradient(0, 0, 0, height);
+    sky.addColorStop(0, colorMix([7, 13, 34], [41, 101, 139], daylight));
+    sky.addColorStop(0.68, colorMix([25, 43, 76], [183, 200, 178], daylight));
+    sky.addColorStop(1, colorMix([20, 37, 52], [103, 138, 119], daylight));
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, width, height);
+
+    // Each profile is sampled from a different scale of the same unbounded noise space.
+    // Only the view window moves; there is no tiled texture or reset point.
+    for (let col = 0; col < columns; col++) {
+      const worldX = col + scroll;
+      const distant = fbm1(worldX * 0.012, 17);
+      const distantDetail = fbm1(worldX * 0.039 + 12.7, 31);
+      let far = rows * (0.425 - (distant - 0.5) * 0.235 + (distantDetail - 0.5) * 0.035);
+      let middle = rows * (0.605 - (fbm1(worldX * 0.022 + 83, 53) - 0.5) * 0.205);
+      let front = rows * (0.83 - (fbm1(worldX * 0.031 + 171, 79) - 0.5) * 0.22);
+      far = clamp(far, 2, rows * 0.68);
+      middle = clamp(Math.max(middle, far + rows * 0.075), 0, rows * 0.82);
+      front = clamp(Math.max(front, middle + rows * 0.075), 0, rows - 1);
+      farLine[col] = far;
+      middleLine[col] = middle;
+      frontLine[col] = front;
+      shoreLine[col] = rows * (0.685 - (fbm1(worldX * 0.018 + 291, 101) - 0.5) * 0.024);
+    }
+
+    const sunCol = Math.floor(columns * (0.72 + 0.095 * Math.sin(time * 0.025)));
+    const sunRow = Math.floor(rows * (0.20 + 0.045 * Math.cos(time * 0.031)));
+    const sunColor = colorMix([230, 194, 147], [255, 248, 204], daylight);
+
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < columns; col++) {
+        const worldX = col + scroll;
+        const far = farLine[col], middle = middleLine[col], front = frontLine[col];
+        if (row < far) {
+          if (col === sunCol && row === sunRow && daylight > 0.12) {
+            drawGlyph('O', col, row, sunColor);
+            continue;
+          }
+          const cloudX = (col + scroll * 0.38) * 0.031 + time * 0.012;
+          const cloudY = row * 0.13 + time * 0.006;
+          const cloud = fbm2(cloudX, cloudY, 401);
+          if (cloud > 0.635) {
+            const glyph = cloud > 0.755 ? '▒' : cloud > 0.695 ? '░' : '.';
+            drawGlyph(glyph, col, row, cloudColor);
+          } else if (daylight < 0.30 && hash2(Math.floor(worldX), row, 733) > 0.9972) {
+            drawGlyph('*', col, row, starColor);
+          }
+          continue;
+        }
+
+        const terrainDetail = valueNoise2(worldX * 0.105, row * 0.24, 607);
+        if (row < middle) {
+          const depth = (row - far) / Math.max(1, middle - far);
+          const density = 0.12 + depth * 0.67 + (terrainDetail - 0.5) * 0.25;
+          const glyph = depth < 0.075 ? (terrainDetail > 0.52 ? '^' : '.') : glyphFor(density);
+          drawGlyph(glyph, col, row, farColor);
+        } else if (row < front) {
+          if (row >= shoreLine[col]) {
+            const wave = 0.5 + 0.5 * Math.sin(time * 1.15 + worldX * 0.31 + row * 0.78);
+            const glyph = wave > 0.82 ? '~' : wave > 0.47 ? '-' : (terrainDetail > 0.56 ? '.' : ' ');
+            drawGlyph(glyph, col, row, wave > 0.82 ? waterGlint : waterColor);
+          } else {
+            const depth = (row - middle) / Math.max(1, front - middle);
+            const density = 0.13 + depth * 0.69 + (terrainDetail - 0.5) * 0.32;
+            const glyph = depth < 0.065 ? (terrainDetail > 0.5 ? '^' : '.') : glyphFor(density);
+            drawGlyph(glyph, col, row, middleColor);
+          }
+        } else {
+          const depth = (row - front) / Math.max(1, rows - front);
+          const density = 0.22 + depth * 0.71 + (terrainDetail - 0.5) * 0.24;
+          let glyph = glyphFor(density);
+          if (depth < 0.16 && hash2(Math.floor(worldX), row, 977) > 0.988) glyph = '|';
+          drawGlyph(glyph, col, row, foregroundColor);
+        }
+      }
+    }
+
+    if (time - lastReadout > 0.5) {
+      readout.textContent = `${daylight > 0.67 ? 'DAYLIGHT' : daylight < 0.30 ? 'NIGHTFALL' : 'TWILIGHT'} · ${columns} × ${rows} ASCII CELLS`;
+      lastReadout = time;
+    }
+  }
+
+  function frame(now) {
+    const dt = previousFrame ? Math.min(0.05, (now - previousFrame) / 1000) : 0;
+    previousFrame = now;
+    elapsed += dt;
+    render(elapsed);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

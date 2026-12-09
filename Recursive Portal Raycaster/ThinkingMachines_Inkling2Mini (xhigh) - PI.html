@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Threshold — Portal Raycaster</title>
+<style>
+  :root { color-scheme: dark; --cyan:#8cf5ff; --violet:#bd8cff; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#050912; font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  #view { display:block; width:100vw; height:100vh; }
+  .hud { position:fixed; z-index:2; color:#d9f2fa; text-shadow:0 1px 8px #000; pointer-events:none; }
+  #title { left:22px; top:18px; font-size:12px; letter-spacing:.24em; font-weight:700; color:#b9faff; }
+  #title small { display:block; margin-top:4px; font-size:9px; letter-spacing:.18em; color:#8294ad; font-weight:500; }
+  #readout { right:20px; top:18px; text-align:right; font:10px/1.7 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.08em; color:#9cb7c5; }
+  #readout strong { color:#d3fbff; font-weight:600; }
+  #help { left:20px; bottom:18px; max-width:320px; padding:10px 13px; border:1px solid #7894a52b; border-radius:8px; background:#06101bbd; backdrop-filter:blur(8px); font-size:10px; line-height:1.65; color:#91a9b8; }
+  #help b { color:#d7faff; font-weight:600; }
+  #reset { pointer-events:auto; position:fixed; z-index:3; right:20px; bottom:18px; border:1px solid #8cf5ff66; border-radius:7px; padding:8px 12px; color:#bdfaff; background:#081a25dd; font:10px ui-monospace,monospace; letter-spacing:.12em; cursor:pointer; }
+  #reset:hover { background:#10303b; border-color:#8cf5ff; }
+  #mapbox { position:fixed; right:18px; top:64px; width:164px; height:128px; padding:6px; border:1px solid #7894a538; border-radius:9px; background:#06101bbd; box-shadow:0 6px 30px #0008; }
+  #map { display:block; width:100%; height:100%; }
+  .crosshair { position:fixed; left:50%; top:50%; width:4px; height:4px; margin:-2px; z-index:1; border-radius:50%; background:#c8fbff8c; box-shadow:0 0 9px #73edff; pointer-events:none; }
+  @media(max-width:600px) { #mapbox { width:128px;height:104px;top:57px;right:10px; } #title { left:12px;top:12px; } #readout { right:12px;top:12px; } #help { left:10px;bottom:12px;max-width:230px;font-size:9px; } #reset { right:10px;bottom:12px; } }
+</style>
+</head>
+<body>
+<canvas id="view" aria-label="First-person portal maze"></canvas>
+<div class="hud" id="title">THRESHOLD <small>AN EXERCISE IN IMPOSSIBLE SPACE</small></div>
+<div class="hud" id="readout"><strong>LINKED PORTALS</strong><br><span id="status">DEPTH 0 / 3 · 60 FPS</span></div>
+<div id="mapbox"><canvas id="map" width="304" height="224" aria-label="Maze minimap"></canvas></div>
+<div class="crosshair"></div>
+<div class="hud" id="help"><b>W / S</b> move · <b>A / D</b> strafe · <b>← / →</b> turn<br>Walk through a glowing threshold to emerge at its twin. <b>R</b> resets.</div>
+<button id="reset" type="button">RESET POSITION</button>
+<script>
+(() => {
+  'use strict';
+  const screen = document.getElementById('view');
+  const screenCtx = screen.getContext('2d', { alpha:false });
+  const mapCanvas = document.getElementById('map');
+  const mapCtx = mapCanvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const low = document.createElement('canvas');
+  const lowCtx = low.getContext('2d', { alpha:false });
+
+  // A compact grid maze. Portal openings occupy the exposed face of a solid wall cell.
+  const MW = 17, MH = 13, map = new Uint8Array(MW * MH);
+  for (let y=0; y<MH; y++) for (let x=0; x<MW; x++) {
+    map[y*MW+x] = (x===0 || y===0 || x===MW-1 || y===MH-1) ? 1 : 0;
+  }
+  for (let y=1; y<MH-1; y++) if (y!==6) map[y*MW+8] = 1;
+  for (let x=10; x<=14; x++) map[7*MW+x] = 1;
+  for (let y=8; y<=10; y++) if (y!==9) map[y*MW+3] = 1;
+  for (let y=2; y<=4; y++) if (y!==3) map[y*MW+12] = 1;
+
+  // Tangents use t=(-ny,nx). The mapping flips both local coordinates and normal
+  // components, which is a rigid half-turn/rotation that preserves handed motion.
+  const PORTAL_HALF = 0.43;
+  const portals = [
+    {x:9,  y:4.5, nx:1,  ny:0,  tx:0, ty:1,  hue:190},
+    {x:12, y:4.5, nx:-1, ny:0,  tx:0, ty:-1, hue:278}
+  ];
+  const MAX_DEPTH = 3, MAX_DISTANCE = 26, MAX_STEPS = 96, PLAYER_R = 0.19;
+  const CEILING = 1.8, EYE = 0.88, FOV = Math.PI * 0.39;
+  const player = { x:10.6, y:4.5, angle:Math.PI, vx:0, vy:0 };
+  const keys = Object.create(null);
+  let lockedPortal = -1, portalCooldown = 0;
+  let W=0, H=0, focal=0, horizon=0, pixels=null, frameCount=0;
+  let fpsClock=0, fpsFrames=0, shownFps=60, shownDepth=0, lastTime=0, simTime=0;
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const scratch = {
+    routeCount:0, routeCum:new Float64Array(MAX_DEPTH), routeX:new Float64Array(MAX_DEPTH),
+    routeY:new Float64Array(MAX_DEPTH), routeDX:new Float64Array(MAX_DEPTH), routeDY:new Float64Array(MAX_DEPTH),
+    distance:MAX_DISTANCE, hit:false, hitX:0, hitY:0, side:0, nx:0, ny:0,
+    portalCount:0, firstPortal:-1, firstPortalDistance:0, firstPortalAlong:0,
+    sealedPortal:-1, sealedAlong:0, matchAlong:0, colorR:0, colorG:0, colorB:0
+  };
+
+  const clamp = (v,a,b) => v<a?a:(v>b?b:v);
+  const fract = v => v-Math.floor(v);
+  function isWall(x,y) {
+    if (x<0 || y<0 || x>=MW || y>=MH) return true;
+    return map[y*MW+x] !== 0;
+  }
+  function collides(x,y) {
+    const minX=Math.floor(x-PLAYER_R), maxX=Math.floor(x+PLAYER_R);
+    const minY=Math.floor(y-PLAYER_R), maxY=Math.floor(y+PLAYER_R);
+    for (let cy=minY; cy<=maxY; cy++) for (let cx=minX; cx<=maxX; cx++) {
+      if (!isWall(cx,cy)) continue;
+      const qx=clamp(x,cx,cx+1), qy=clamp(y,cy,cy+1);
+      const dx=x-qx, dy=y-qy;
+      if (dx*dx+dy*dy < PLAYER_R*PLAYER_R) return true;
+    }
+    return false;
+  }
+
+  // Convert vectors/offsets between portal frames. Incoming normal motion is reversed
+  // into the destination's outward normal; tangent direction remains physically consistent.
+  function mapVector(vx,vy,src,dst) {
+    const tangent=vx*src.tx+vy*src.ty, normal=vx*src.nx+vy*src.ny;
+    return {x:-tangent*dst.tx-normal*dst.nx, y:-tangent*dst.ty-normal*dst.ny};
+  }
+  function crossPortal(oldX,oldY,newX,newY) {
+    if (portalCooldown>0) return false;
+    for (let i=0; i<2; i++) {
+      const src=portals[i], dst=portals[1-i];
+      if (i===lockedPortal) continue;
+      const d0=(oldX-src.x)*src.nx+(oldY-src.y)*src.ny;
+      const d1=(newX-src.x)*src.nx+(newY-src.y)*src.ny;
+      if (!(d0>0 && d1<=0)) continue;
+      const f=d0/(d0-d1), cx=oldX+(newX-oldX)*f, cy=oldY+(newY-oldY)*f;
+      const offset=(cx-src.x)*src.tx+(cy-src.y)*src.ty;
+      if (Math.abs(offset)>PORTAL_HALF-PLAYER_R*0.72) continue;
+      const remainX=newX-cx, remainY=newY-cy;
+      const tangent=remainX*src.tx+remainY*src.ty, normal=remainX*src.nx+remainY*src.ny;
+      const outX=-tangent*dst.tx-normal*dst.nx;
+      const outY=-tangent*dst.ty-normal*dst.ny;
+      const exitX=dst.x-offset*dst.tx+dst.nx*(PLAYER_R+0.045);
+      const exitY=dst.y-offset*dst.ty+dst.ny*(PLAYER_R+0.045);
+      player.x=exitX+outX; player.y=exitY+outY;
+      const vel=mapVector(player.vx,player.vy,src,dst);
+      player.vx=vel.x; player.vy=vel.y;
+      if (Math.hypot(player.vx,player.vy)>0.001) player.angle=Math.atan2(player.vy,player.vx);
+      lockedPortal=1-i; portalCooldown=0.48;
+      return true;
+    }
+    return false;
+  }
+  function movePlayer(dt) {
+    const turn=(keys.ArrowRight||keys.KeyL?1:0)-(keys.ArrowLeft||keys.KeyJ?1:0);
+    player.angle += turn*1.85*dt;
+    const forward=(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
+    const strafe=(keys.KeyD?1:0)-(keys.KeyA?1:0);
+    let tx=Math.cos(player.angle)*forward-Math.sin(player.angle)*strafe;
+    let ty=Math.sin(player.angle)*forward+Math.cos(player.angle)*strafe;
+    const mag=Math.hypot(tx,ty);
+    if (mag>1) { tx/=mag; ty/=mag; }
+    tx*=2.55; ty*=2.55;
+    const blend=1-Math.exp(-dt*7.5);
+    player.vx+=(tx-player.vx)*blend; player.vy+=(ty-player.vy)*blend;
+    const oldX=player.x, oldY=player.y;
+    let nx=oldX+player.vx*dt, ny=oldY+player.vy*dt;
+    if (crossPortal(oldX,oldY,nx,ny)) { nx=player.x; ny=player.y; }
+    if (!collides(nx,player.y)) player.x=nx; else player.vx=0;
+    if (!collides(player.x,ny)) player.y=ny; else player.vy=0;
+    if (portalCooldown>0) {
+      portalCooldown=Math.max(0,portalCooldown-dt);
+      if (portalCooldown===0) lockedPortal=-1;
+    }
+  }
+
+  function matchingPortal(hitX,hitY,nx,ny) {
+    for (let i=0;i<2;i++) {
+      const p=portals[i];
+      if (nx*p.nx+ny*p.ny < 0.999) continue;
+      const along=(hitX-p.x)*p.tx+(hitY-p.y)*p.ty;
+      const off=(hitX-p.x)*p.nx+(hitY-p.y)*p.ny;
+      if (Math.abs(along)<=PORTAL_HALF && Math.abs(off)<0.002) { scratch.matchAlong=along; return i; }
+    }
+    return -1;
+  }
+
+  // Grid DDA: step to the next x/y cell boundary, testing each entered wall cell.
+  // A matching portal face records a transformed ray origin/direction and resumes DDA.
+  // Distances are accumulated across segments; MAX_DEPTH and MAX_DISTANCE bound recursion.
+  function traceRay(dirX,dirY) {
+    const s=scratch;
+    s.routeCount=0; s.portalCount=0; s.firstPortal=-1; s.sealedPortal=-1;
+    s.hit=false; s.distance=MAX_DISTANCE;
+    let ox=player.x, oy=player.y, dx=dirX, dy=dirY, total=0;
+    for (let depth=0; depth<=MAX_DEPTH; depth++) {
+      let cx=Math.floor(ox), cy=Math.floor(oy);
+      const stepX=dx<0?-1:1, stepY=dy<0?-1:1;
+      const deltaX=Math.abs(1/(dx||1e-12)), deltaY=Math.abs(1/(dy||1e-12));
+      let sideX=dx<0?(ox-cx)*deltaX:(cx+1-ox)*deltaX;
+      let sideY=dy<0?(oy-cy)*deltaY:(cy+1-oy)*deltaY;
+      let didPortal=false;
+      for (let steps=0;steps<MAX_STEPS;steps++) {
+        let t, side, nx=0, ny=0;
+        if (sideX<sideY) { t=sideX; sideX+=deltaX; cx+=stepX; side=0; nx=-stepX; }
+        else { t=sideY; sideY+=deltaY; cy+=stepY; side=1; ny=-stepY; }
+        if (t > MAX_DISTANCE-total) { s.distance=MAX_DISTANCE; return; }
+        if (!isWall(cx,cy)) continue;
+        const hx=ox+dx*t, hy=oy+dy*t;
+        const match=matchingPortal(hx,hy,nx,ny), along=s.matchAlong;
+        if (match>=0 && depth<MAX_DEPTH) {
+          const src=portals[match], dst=portals[1-match];
+          if (s.firstPortal<0) {
+            s.firstPortal=match; s.firstPortalDistance=total+t; s.firstPortalAlong=along;
+          }
+          const tangent=dx*src.tx+dy*src.ty, normal=dx*src.nx+dy*src.ny;
+          const ndx=-tangent*dst.tx-normal*dst.nx;
+          const ndy=-tangent*dst.ty-normal*dst.ny;
+          const startX=dst.x-along*dst.tx+dst.nx*0.012;
+          const startY=dst.y-along*dst.ty+dst.ny*0.012;
+          const ri=s.routeCount++;
+          s.routeCum[ri]=total+t; s.routeX[ri]=startX; s.routeY[ri]=startY;
+          s.routeDX[ri]=ndx; s.routeDY[ri]=ndy;
+          s.portalCount++;
+          total+=t; ox=startX; oy=startY; dx=ndx; dy=ndy;
+          didPortal=true; break;
+        }
+        s.hit=true; s.distance=total+t; s.hitX=hx; s.hitY=hy; s.side=side; s.nx=nx; s.ny=ny;
+        if (match>=0) { s.sealedPortal=match; s.sealedAlong=along; }
+        return;
+      }
+      if (!didPortal) { s.hit=false; s.distance=MAX_DISTANCE; return; }
+    }
+    s.hit=false; s.distance=MAX_DISTANCE;
+  }
+
+  function resize() {
+    const cssW=window.innerWidth, cssH=window.innerHeight;
+    screen.width=Math.max(1,Math.floor(cssW*dpr)); screen.height=Math.max(1,Math.floor(cssH*dpr));
+    W=clamp(Math.floor(cssW*0.46),320,560);
+    H=clamp(Math.round(W*cssH/cssW),180,360);
+    low.width=W; low.height=H;
+    pixels=lowCtx.createImageData(W,H);
+    focal=(W*0.5)/Math.tan(FOV*0.5); horizon=H*0.505;
+    screenCtx.imageSmoothingEnabled=true;
+  }
+  window.addEventListener('resize',resize,{passive:true});
+
+  function shadeFloor(wx,wy,dist,ceiling) {
+    const ix=Math.floor(wx), iy=Math.floor(wy), fx=fract(wx), fy=fract(wy);
+    const checker=((ix+iy)&1)?0.88:1.0;
+    const seam=Math.min(fx,1-fx,fy,1-fy);
+    const line=seam<0.022 ? 0.60 : 1;
+    const grain=0.94+0.06*Math.sin(wx*7.1+wy*3.4)*Math.sin(wy*5.7-wx*2.2);
+    const fade=1/(1+dist*(ceiling?0.055:0.075));
+    const g=ceiling?0.34:0.43;
+    let r=(ceiling?26:26)*checker*line*grain*fade;
+    let gg=(ceiling?43:57)*checker*line*grain*fade;
+    let b=(ceiling?67:72)*checker*line*grain*fade;
+    if (!ceiling) { r += 5*(1-fy)*fade; gg += 7*(1-fy)*fade; }
+    const fog=clamp((dist-7)/23,0,0.72);
+    r=r*(1-fog)+7*fog; gg=gg*(1-fog)+13*fog; b=b*(1-fog)+24*fog;
+    scratch.colorR=r; scratch.colorG=gg; scratch.colorB=b;
+  }
+  function shadeWall(x,y,dist,worldZ) {
+    let u=scratch.side===0?fract(y):fract(x);
+    const row=Math.floor(worldZ*1.7), brickU=fract(u+(row&1)*0.5), brickV=fract(worldZ*1.7);
+    const mortar=(brickU<0.035 || brickU>0.965 || brickV<0.045 || brickV>0.955);
+    const grain=0.90+0.10*Math.sin(x*5.3+y*8.1+worldZ*4.7);
+    const face=scratch.side===0?1:0.78;
+    const light=face*grain/(1+dist*0.105)*(mortar?0.58:1);
+    let r=43*light, g=74*light, b=99*light;
+    // A procedural portal seal appears if a ray reaches another threshold at the depth cap.
+    if (scratch.sealedPortal>=0 && Math.abs(scratch.sealedAlong)>PORTAL_HALF-0.16) {
+      const pulse=0.5+0.5*Math.sin(simTime*2.1+worldZ*8);
+      r+=12*pulse; g+=32*pulse; b+=60*pulse;
+    }
+    const fog=clamp((dist-6)/22,0,0.78);
+    r=r*(1-fog)+7*fog; g=g*(1-fog)+13*fog; b=b*(1-fog)+24*fog;
+    scratch.colorR=r; scratch.colorG=g; scratch.colorB=b;
+  }
+
+  function render() {
+    const data=pixels.data, s=scratch;
+    let maxPortalDepth=0;
+    for (let x=0; x<W; x++) {
+      const cameraX=(2*(x+0.5)/W)-1;
+      const rayAngle=player.angle+Math.atan(cameraX*Math.tan(FOV*0.5));
+      const dx=Math.cos(rayAngle), dy=Math.sin(rayAngle);
+      const cosOff=Math.max(0.16,Math.cos(rayAngle-player.angle));
+      traceRay(dx,dy);
+      if (s.portalCount>maxPortalDepth) maxPortalDepth=s.portalCount;
+      // Multiplying accumulated ray length by cos(angle-from-camera-forward) removes fisheye distortion.
+      const wallD=s.distance, wallPerp=wallD*cosOff;
+      const firstPerp=s.firstPortal>=0?s.firstPortalDistance*cosOff:0;
+      const first= s.firstPortal>=0 ? portals[s.firstPortal] : null;
+      const firstTop=first ? horizon-focal*(CEILING-EYE)/Math.max(.03,firstPerp) : 0;
+      const firstBottom=first ? horizon+focal*EYE/Math.max(.03,firstPerp) : 0;
+      for (let y=0; y<H; y++) {
+        let r,g,b, surfaceD=0;
+        if (y>horizon+0.5) {
+          const d=focal*EYE/(y-horizon);
+          if (d<wallD) {
+            surfaceD=d;
+            let wx=player.x+dx*d, wy=player.y+dy*d;
+            for (let k=s.routeCount-1;k>=0;k--) if (d>=s.routeCum[k]) {
+              const dd=d-s.routeCum[k]; wx=s.routeX[k]+s.routeDX[k]*dd; wy=s.routeY[k]+s.routeDY[k]*dd; break;
+            }
+            shadeFloor(wx,wy,d*cosOff,false); r=s.colorR;g=s.colorG;b=s.colorB;
+          } else if (s.hit) {
+            surfaceD=wallD;
+            const z=EYE-((y-horizon)*wallPerp/focal);
+            shadeWall(s.hitX,s.hitY,wallPerp,z); r=s.colorR;g=s.colorG;b=s.colorB;
+          } else { r=7;g=13;b=24;surfaceD=MAX_DISTANCE; }
+        } else if (y<horizon-0.5) {
+          const d=focal*(CEILING-EYE)/(horizon-y);
+          if (d<wallD) {
+            surfaceD=d;
+            let wx=player.x+dx*d, wy=player.y+dy*d;
+            for (let k=s.routeCount-1;k>=0;k--) if (d>=s.routeCum[k]) {
+              const dd=d-s.routeCum[k]; wx=s.routeX[k]+s.routeDX[k]*dd; wy=s.routeY[k]+s.routeDY[k]*dd; break;
+            }
+            shadeFloor(wx,wy,d*cosOff,true); r=s.colorR;g=s.colorG;b=s.colorB;
+          } else if (s.hit) {
+            surfaceD=wallD;
+            const z=EYE-((y-horizon)*wallPerp/focal);
+            shadeWall(s.hitX,s.hitY,wallPerp,z); r=s.colorR;g=s.colorG;b=s.colorB;
+          } else {
+            const sky=clamp((horizon-y)/H,0,1); r=8+5*sky;g=15+10*sky;b=27+20*sky;surfaceD=MAX_DISTANCE;
+          }
+        } else {
+          r=14;g=28;b=42;surfaceD=MAX_DISTANCE;
+        }
+        // Screen-space neon lintels and jambs make the actual passable aperture legible.
+        if (first && surfaceD>=s.firstPortalDistance-0.015) {
+          const edgeY=Math.min(Math.abs(y-firstTop),Math.abs(y-firstBottom));
+          const edgeX=Math.abs(s.firstPortalAlong)>PORTAL_HALF-0.075;
+          if (edgeY<1.7 || (edgeX && y>firstTop && y<firstBottom)) {
+            const glow=clamp((edgeY<1.7?0.78:0.55)*(1-Math.max(0,firstPerp-8)*0.045),0.12,0.82);
+            const tintR=first.hue<220?88:192, tintG=first.hue<220?238:124, tintB=255;
+            r=r*(1-glow)+tintR*glow; g=g*(1-glow)+tintG*glow; b=b*(1-glow)+tintB*glow;
+          }
+        }
+        const i=(y*W+x)*4;
+        data[i]=r; data[i+1]=g; data[i+2]=b; data[i+3]=255;
+      }
+    }
+    shownDepth=maxPortalDepth;
+    lowCtx.putImageData(pixels,0,0);
+    screenCtx.drawImage(low,0,0,screen.width,screen.height);
+  }
+
+  function drawMap() {
+    const c=mapCtx, cw=mapCanvas.width, ch=mapCanvas.height;
+    c.clearRect(0,0,cw,ch); c.fillStyle='#07111b'; c.fillRect(0,0,cw,ch);
+    const cell=13, ox=(cw-MW*cell)*0.5, oy=(ch-MH*cell)*0.5;
+    for (let y=0;y<MH;y++) for (let x=0;x<MW;x++) {
+      if (map[y*MW+x]) { c.fillStyle='#263849'; c.fillRect(ox+x*cell,oy+y*cell,cell-1,cell-1); }
+      else { c.fillStyle=((x+y)&1)?'#0c1b27':'#0a1722'; c.fillRect(ox+x*cell,oy+y*cell,cell-1,cell-1); }
+    }
+    for (let i=0;i<2;i++) {
+      const p=portals[i], px=ox+p.x*cell, py=oy+p.y*cell;
+      c.strokeStyle=i===0?'#73f5ff':'#d29aff'; c.lineWidth=3; c.lineCap='round';
+      c.beginPath(); c.moveTo(px-p.tx*PORTAL_HALF*cell,py-p.ty*PORTAL_HALF*cell); c.lineTo(px+p.tx*PORTAL_HALF*cell,py+p.ty*PORTAL_HALF*cell); c.stroke();
+    }
+    const px=ox+player.x*cell, py=oy+player.y*cell;
+    c.fillStyle='#e7ffff'; c.shadowColor='#85f6ff'; c.shadowBlur=8;
+    c.beginPath(); c.arc(px,py,3.5,0,Math.PI*2); c.fill(); c.shadowBlur=0;
+    c.strokeStyle='#bdfaff'; c.lineWidth=1.5; c.beginPath(); c.moveTo(px,py); c.lineTo(px+Math.cos(player.angle)*10,py+Math.sin(player.angle)*10); c.stroke();
+  }
+
+  function reset() {
+    player.x=10.6; player.y=4.5; player.angle=Math.PI; player.vx=0; player.vy=0;
+    portalCooldown=0; lockedPortal=-1;
+  }
+  document.getElementById('reset').addEventListener('click',reset);
+  window.addEventListener('keydown',e=>{
+    if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+    if (e.code==='KeyR') reset();
+    keys[e.code]=true;
+  });
+  window.addEventListener('keyup',e=>{ keys[e.code]=false; });
+  window.addEventListener('blur',()=>{ for (const k in keys) keys[k]=false; });
+
+  function frame(now) {
+    if (!lastTime) lastTime=now;
+    const dt=Math.min(0.035,Math.max(0,(now-lastTime)/1000)); lastTime=now; simTime+=dt;
+    movePlayer(dt); render(); drawMap();
+    frameCount++; fpsClock+=dt; fpsFrames++;
+    if (fpsClock>=0.4) {
+      shownFps=Math.round(fpsFrames/fpsClock); fpsClock=0; fpsFrames=0;
+      statusEl.textContent=`DEPTH ${shownDepth} / ${MAX_DEPTH} · ${shownFps} FPS`;
+    }
+    requestAnimationFrame(frame);
+  }
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

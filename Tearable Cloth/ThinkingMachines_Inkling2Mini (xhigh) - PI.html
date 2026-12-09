@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silk / Tension Study</title>
+<style>
+  :root { color-scheme: dark; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #081116; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  .hud { position: fixed; z-index: 2; top: 22px; left: 26px; pointer-events: none; color: #d8e8e7; text-shadow: 0 2px 14px #000; }
+  .title { font: 600 12px/1.4 ui-monospace, monospace; letter-spacing: .23em; text-transform: uppercase; }
+  .sub { margin-top: 5px; color: #789194; font: 10px/1.5 ui-monospace, monospace; letter-spacing: .08em; }
+  .instructions { position: fixed; z-index: 2; left: 26px; bottom: 21px; max-width: calc(100vw - 150px); color: #91a9a9; font: 10px/1.8 ui-monospace, monospace; letter-spacing: .04em; pointer-events: none; }
+  .instructions b { color: #d2e4df; font-weight: 500; }
+  button { position: fixed; z-index: 3; right: 24px; top: 21px; color: #b4c9c6; border: 1px solid #385154; background: rgba(10,23,28,.72); padding: 8px 11px; font: 10px ui-monospace, monospace; letter-spacing: .14em; text-transform: uppercase; cursor: pointer; }
+  button:hover { color: #effff8; border-color: #82aaa5; }
+  .signature { position: fixed; right: 26px; bottom: 23px; color: #526b70; font: 9px ui-monospace, monospace; letter-spacing: .17em; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="Interactive cloth physics simulation"></canvas>
+<div class="hud"><div class="title">Silk / Tension Study</div><div class="sub">VERLET FABRIC · WIND FIELD · 3D PROJECTION</div></div>
+<button id="reset" type="button">Reset weave</button>
+<div class="instructions"><b>DRAG</b> fabric to pull &nbsp;·&nbsp; drag the orb to move it<br><b>C + DRAG</b> or right-drag to cut threads &nbsp;·&nbsp; <b>R</b> reset</div>
+<div class="signature">FIELD NOTES — 04</div>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const COLS = 44, ROWS = 32, COUNT = COLS * ROWS;
+  const FIXED_DT = 1 / 60, MAX_STEPS = 3, SOLVER_PASSES = 7;
+  const DAMPING = 0.994, GRAVITY = 920;
+  const KIND_H = 0, KIND_V = 1, KIND_SHEAR = 2, KIND_BEND_H = 3, KIND_BEND_V = 4;
+  let W = 0, H = 0, dpr = 1, time = 0, accumulator = 0, lastFrame = 0;
+  let pxPerX = 1, pxPerY = 1, clothLeft = 0, clothTop = 0, clothWidth = 0, clothHeight = 0;
+  let x, y, z, oldX, oldY, oldZ, pinned, anchorX, anchorY, constraints;
+  let constraintCount = 0, hMap, vMap, downMap, upMap, grabIndex = -1;
+  let pointer = { x: 0, y: 0, lastX: 0, lastY: 0, down: false, cut: false, targetX: 0, targetY: 0 };
+  let cuttingKey = false, objectDrag = false, pointerId = null;
+  const orb = { x: 0, y: 0, z: 44, radius: 72, vx: 0, vy: 0 };
+
+  const idx = (r, c) => r * COLS + c;
+  const hIdx = (r, c) => r * (COLS - 1) + c;
+  const vIdx = (r, c) => r * COLS + c;
+  const cellIdx = (r, c) => r * (COLS - 1) + c;
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+  function projectedX(i) { return x[i] + z[i] * 0.34; }
+  function projectedY(i) { return y[i] - z[i] * 0.18; }
+  function screenToWorldX(sx, zz) { return sx - zz * 0.34; }
+  function screenToWorldY(sy, zz) { return sy + zz * 0.18; }
+
+  function initialize() {
+    const aspect = (COLS - 1) / (ROWS - 1);
+    clothWidth = Math.min(W * 0.82, H * 0.67 * aspect);
+    clothHeight = clothWidth / aspect;
+    clothLeft = (W - clothWidth) * 0.5;
+    clothTop = Math.max(68, (H - clothHeight) * 0.13);
+    pxPerX = clothWidth / (COLS - 1);
+    pxPerY = clothHeight / (ROWS - 1);
+
+    x = new Float32Array(COUNT); y = new Float32Array(COUNT); z = new Float32Array(COUNT);
+    oldX = new Float32Array(COUNT); oldY = new Float32Array(COUNT); oldZ = new Float32Array(COUNT);
+    pinned = new Uint8Array(COUNT); anchorX = new Float32Array(COUNT); anchorY = new Float32Array(COUNT);
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const i = idx(r, c);
+        x[i] = oldX[i] = clothLeft + c * pxPerX;
+        y[i] = oldY[i] = clothTop + r * pxPerY;
+        z[i] = oldZ[i] = 0;
+        if (r === 0 && (c === 0 || c === COLS - 1 || c % 6 === 0)) {
+          pinned[i] = 1;
+          anchorX[i] = x[i]; anchorY[i] = y[i];
+        }
+      }
+    }
+
+    const capacity = 9000;
+    constraints = {
+      a: new Int16Array(capacity), b: new Int16Array(capacity), kind: new Uint8Array(capacity),
+      rest: new Float32Array(capacity), rx: new Float32Array(capacity), ry: new Float32Array(capacity), rz: new Float32Array(capacity),
+      alive: new Uint8Array(capacity)
+    };
+    hMap = new Int32Array(ROWS * (COLS - 1));
+    vMap = new Int32Array((ROWS - 1) * COLS);
+    downMap = new Int32Array((ROWS - 1) * (COLS - 1));
+    upMap = new Int32Array((ROWS - 1) * (COLS - 1));
+    hMap.fill(-1); vMap.fill(-1); downMap.fill(-1); upMap.fill(-1);
+    constraintCount = 0;
+
+    function add(a, b, kind, map, mapIndex) {
+      const n = constraintCount++;
+      const dx = x[b] - x[a], dy = y[b] - y[a], dz = z[b] - z[a];
+      constraints.a[n] = a; constraints.b[n] = b; constraints.kind[n] = kind;
+      constraints.rx[n] = dx; constraints.ry[n] = dy; constraints.rz[n] = dz;
+      constraints.rest[n] = Math.hypot(dx, dy, dz); constraints.alive[n] = 1;
+      if (map) map[mapIndex] = n;
+    }
+
+    // Structural links, both shear diagonals, then longer-range bending links.
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS - 1; c++)
+      add(idx(r, c), idx(r, c + 1), KIND_H, hMap, hIdx(r, c));
+    for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS; c++)
+      add(idx(r, c), idx(r + 1, c), KIND_V, vMap, vIdx(r, c));
+    for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS - 1; c++) {
+      const ci = cellIdx(r, c);
+      add(idx(r, c), idx(r + 1, c + 1), KIND_SHEAR, downMap, ci);
+      add(idx(r, c + 1), idx(r + 1, c), KIND_SHEAR, upMap, ci);
+    }
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS - 2; c++)
+      add(idx(r, c), idx(r, c + 2), KIND_BEND_H, null, 0);
+    for (let r = 0; r < ROWS - 2; r++) for (let c = 0; c < COLS; c++)
+      add(idx(r, c), idx(r + 2, c), KIND_BEND_V, null, 0);
+
+    orb.x = W * 0.5;
+    orb.y = clamp(clothTop + clothHeight * 0.66, H * 0.48, H * 0.84);
+    orb.z = 48;
+    orb.radius = clamp(Math.min(W, H) * 0.085, 45, 82);
+    grabIndex = -1; objectDrag = false; pointer.down = false; pointer.cut = false;
+    accumulator = 0; lastFrame = 0;
+  }
+
+  function resize() {
+    const oldW = W, oldH = H;
+    W = window.innerWidth; H = window.innerHeight;
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!x || !oldW || !oldH) { initialize(); return; }
+    const sx = W / oldW, sy = H / oldH, sz = Math.min(sx, sy);
+    for (let i = 0; i < COUNT; i++) {
+      x[i] *= sx; oldX[i] *= sx; y[i] *= sy; oldY[i] *= sy; z[i] *= sz; oldZ[i] *= sz;
+      anchorX[i] *= sx; anchorY[i] *= sy;
+    }
+    for (let n = 0; n < constraintCount; n++) {
+      constraints.rx[n] *= sx; constraints.ry[n] *= sy; constraints.rz[n] *= sz;
+      constraints.rest[n] = Math.hypot(constraints.rx[n], constraints.ry[n], constraints.rz[n]);
+    }
+    orb.x *= sx; orb.y *= sy; orb.z *= sz; orb.radius *= sz; orb.vx *= sx; orb.vy *= sy;
+    pointer.x *= sx; pointer.y *= sy; pointer.lastX *= sx; pointer.lastY *= sy;
+    pointer.targetX *= sx; pointer.targetY *= sy;
+    clothLeft *= sx; clothTop *= sy; clothWidth *= sx; clothHeight *= sy; pxPerX *= sx; pxPerY *= sy;
+  }
+
+  // Each distance link is projected back toward its rest length. Pinned and
+  // currently grabbed points have zero inverse mass; compliance varies by type.
+  function solveConstraints() {
+    for (let n = 0; n < constraintCount; n++) {
+      if (!constraints.alive[n]) continue;
+      const a = constraints.a[n], b = constraints.b[n];
+      const dx = x[b] - x[a], dy = y[b] - y[a], dz = z[b] - z[a];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < 1e-8) continue;
+      const d = Math.sqrt(d2), err = (d - constraints.rest[n]) / d;
+      const kind = constraints.kind[n];
+      const stiffness = kind === KIND_H || kind === KIND_V ? 0.88 : kind === KIND_SHEAR ? 0.68 : 0.17;
+      let wa = (pinned[a] || a === grabIndex) ? 0 : 1;
+      let wb = (pinned[b] || b === grabIndex) ? 0 : 1;
+      const sum = wa + wb;
+      if (!sum) continue;
+      const scale = err * stiffness;
+      const cx = dx * scale, cy = dy * scale, cz = dz * scale;
+      if (wa) { const f = wa / sum; x[a] += cx * f; y[a] += cy * f; z[a] += cz * f; }
+      if (wb) { const f = wb / sum; x[b] -= cx * f; y[b] -= cy * f; z[b] -= cz * f; }
+    }
+  }
+
+  // Verlet integration stores the prior position as velocity. A low-frequency,
+  // spatially coherent wind field drives billowing without per-point random kicks.
+  function integrate(dt) {
+    const dt2 = dt * dt;
+    for (let i = 0; i < COUNT; i++) {
+      if (pinned[i]) { x[i] = anchorX[i]; y[i] = anchorY[i]; z[i] = 0; oldX[i] = x[i]; oldY[i] = y[i]; oldZ[i] = z[i]; continue; }
+      if (i === grabIndex && pointer.down && !pointer.cut) {
+        const gz = z[i];
+        x[i] = screenToWorldX(pointer.targetX, gz);
+        y[i] = screenToWorldY(pointer.targetY, gz);
+        oldX[i] = x[i]; oldY[i] = y[i]; oldZ[i] = z[i];
+        continue;
+      }
+      const vx = (x[i] - oldX[i]) * DAMPING;
+      const vy = (y[i] - oldY[i]) * DAMPING;
+      const vz = (z[i] - oldZ[i]) * DAMPING;
+      oldX[i] = x[i]; oldY[i] = y[i]; oldZ[i] = z[i];
+      const localWave = Math.sin(x[i] * 0.009 + time * 1.37) * 0.50 +
+        Math.sin(y[i] * 0.012 - time * 0.91 + x[i] * 0.003) * 0.34 +
+        Math.sin((x[i] + y[i]) * 0.006 + time * 0.57) * 0.16;
+      const gust = 0.5 + 0.5 * Math.sin(time * 0.53 + 0.6 * Math.sin(time * 0.19));
+      const ax = 45 + 52 * Math.sin(time * 0.38) + localWave * 28;
+      const ay = localWave * 18;
+      const az = 45 + 175 * gust + localWave * 82;
+      x[i] += vx + ax * dt2;
+      y[i] += vy + (GRAVITY + ay) * dt2;
+      z[i] += vz + az * dt2;
+      // Bound pathological excursions (e.g. a long tab suspension or extreme pull).
+      x[i] = clamp(x[i], -W * 0.65, W * 1.65);
+      y[i] = clamp(y[i], -H * 0.5, H * 1.8);
+      z[i] = clamp(z[i], -W * 0.42, W * 0.42);
+      if (!Number.isFinite(x[i] + y[i] + z[i])) {
+        x[i] = oldX[i] = anchorX[i] || W * 0.5;
+        y[i] = oldY[i] = clothTop + Math.floor(i / COLS) * pxPerY;
+        z[i] = oldZ[i] = 0;
+      }
+    }
+    if (objectDrag && pointer.down) {
+      const nx = clamp(screenToWorldX(pointer.targetX, orb.z), orb.radius, W - orb.radius);
+      const ny = clamp(screenToWorldY(pointer.targetY, orb.z), orb.radius, H - orb.radius);
+      orb.vx = (nx - orb.x) / Math.max(dt, 1e-3); orb.vy = (ny - orb.y) / Math.max(dt, 1e-3);
+      orb.x = nx; orb.y = ny;
+    } else {
+      orb.vx *= 0.95; orb.vy *= 0.95;
+    }
+  }
+
+  // A finite sphere projects cloth points outward; inward normal velocity is
+  // removed so contact does not inject energy or leave points trapped inside.
+  function collideSphere() {
+    const r = orb.radius + 0.8, r2 = r * r;
+    for (let i = 0; i < COUNT; i++) {
+      if (pinned[i] || i === grabIndex) continue;
+      let dx = x[i] - orb.x, dy = y[i] - orb.y, dz = z[i] - orb.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 >= r2) continue;
+      let d = Math.sqrt(Math.max(d2, 1e-8));
+      if (d < 1e-4) { dx = 0; dy = 0; dz = 1; d = 1; }
+      const nx = dx / d, ny = dy / d, nz = dz / d;
+      const correction = r - d;
+      x[i] += nx * correction; y[i] += ny * correction; z[i] += nz * correction;
+      let vx = x[i] - oldX[i], vy = y[i] - oldY[i], vz = z[i] - oldZ[i];
+      const inward = vx * nx + vy * ny + vz * nz;
+      if (inward < 0) { vx -= inward * nx; vy -= inward * ny; vz -= inward * nz; }
+      oldX[i] = x[i] - vx; oldY[i] = y[i] - vy; oldZ[i] = z[i] - vz;
+    }
+  }
+
+  function maybeBreakStretched() {
+    for (let n = 0; n < constraintCount; n++) {
+      if (!constraints.alive[n]) continue;
+      const a = constraints.a[n], b = constraints.b[n];
+      const dx = x[b] - x[a], dy = y[b] - y[a], dz = z[b] - z[a];
+      const ratio = Math.hypot(dx, dy, dz) / constraints.rest[n];
+      const kind = constraints.kind[n];
+      const limit = (kind === KIND_H || kind === KIND_V) ? 2.45 : kind === KIND_SHEAR ? 2.85 : 3.1;
+      if (ratio > limit) constraints.alive[n] = 0;
+    }
+  }
+
+  function step(dt) {
+    time += dt;
+    integrate(dt);
+    for (let pass = 0; pass < SOLVER_PASSES; pass++) {
+      solveConstraints();
+      collideSphere();
+      for (let c = 0; c < COLS; c++) {
+        const i = idx(0, c);
+        if (pinned[i]) { x[i] = anchorX[i]; y[i] = anchorY[i]; z[i] = 0; }
+      }
+    }
+    maybeBreakStretched();
+  }
+
+  function pointSegmentDistance(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay, d2 = dx * dx + dy * dy;
+    const t = d2 > 1e-7 ? clamp(((px - ax) * dx + (py - ay) * dy) / d2, 0, 1) : 0;
+    return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+  }
+
+  function cutNear(ax, ay, bx, by, radius) {
+    const r2 = radius * radius;
+    for (let n = 0; n < constraintCount; n++) {
+      if (!constraints.alive[n]) continue;
+      const a = constraints.a[n], b = constraints.b[n];
+      const d = pointSegmentDistance((ax + bx) * 0.5, (ay + by) * 0.5, projectedX(a), projectedY(a), projectedX(b), projectedY(b));
+      // Check endpoints too: this keeps cuts reliable during fast pointer motion.
+      const d0 = pointSegmentDistance(ax, ay, projectedX(a), projectedY(a), projectedX(b), projectedY(b));
+      const d1 = pointSegmentDistance(bx, by, projectedX(a), projectedY(a), projectedX(b), projectedY(b));
+      if (d * d < r2 || d0 * d0 < r2 || d1 * d1 < r2) constraints.alive[n] = 0;
+    }
+  }
+
+  function pickFabric(sx, sy) {
+    let best = -1, bestD = 44 * 44;
+    for (let i = 0; i < COUNT; i++) {
+      const dx = projectedX(i) - sx, dy = projectedY(i) - sy, d2 = dx * dx + dy * dy;
+      if (d2 < bestD) { bestD = d2; best = i; }
+    }
+    return best;
+  }
+
+  function canvasPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: (e.clientX - rect.left) * W / rect.width, y: (e.clientY - rect.top) * H / rect.height };
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    const p = canvasPoint(e);
+    pointerId = e.pointerId; canvas.setPointerCapture(pointerId);
+    pointer.x = pointer.lastX = pointer.targetX = p.x;
+    pointer.y = pointer.lastY = pointer.targetY = p.y;
+    pointer.down = true;
+    pointer.cut = e.button === 2 || cuttingKey;
+    if (pointer.cut) {
+      cutNear(p.x, p.y, p.x, p.y, 18);
+    } else if (Math.hypot(p.x - (orb.x + orb.z * 0.34), p.y - (orb.y - orb.z * 0.18)) < orb.radius + 14) {
+      objectDrag = true;
+    } else {
+      grabIndex = pickFabric(p.x, p.y);
+      if (grabIndex >= 0) {
+        oldX[grabIndex] = x[grabIndex]; oldY[grabIndex] = y[grabIndex]; oldZ[grabIndex] = z[grabIndex];
+      }
+    }
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove', e => {
+    const p = canvasPoint(e);
+    pointer.x = p.x; pointer.y = p.y;
+    if (pointer.down && e.pointerId === pointerId) {
+      if (pointer.cut) cutNear(pointer.lastX, pointer.lastY, p.x, p.y, 17);
+      pointer.targetX = p.x; pointer.targetY = p.y;
+      pointer.lastX = p.x; pointer.lastY = p.y;
+    }
+  });
+  function releasePointer(e) {
+    if (pointerId !== null && e.pointerId !== pointerId) return;
+    pointer.down = false; pointer.cut = false; objectDrag = false; grabIndex = -1; pointerId = null;
+  }
+  canvas.addEventListener('pointerup', releasePointer);
+  canvas.addEventListener('pointercancel', releasePointer);
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  window.addEventListener('keydown', e => {
+    if (e.key.toLowerCase() === 'c') { cuttingKey = true; if (pointer.down && !objectDrag) pointer.cut = true; }
+    if (e.key.toLowerCase() === 'r') initialize();
+  });
+  window.addEventListener('keyup', e => { if (e.key.toLowerCase() === 'c') cuttingKey = false; });
+  window.addEventListener('blur', () => { cuttingKey = false; pointer.down = false; pointer.cut = false; objectDrag = false; grabIndex = -1; });
+  document.getElementById('reset').addEventListener('click', initialize);
+  window.addEventListener('resize', resize);
+
+  function drawBackground() {
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#0b171c'); bg.addColorStop(0.55, '#0c1b20'); bg.addColorStop(1, '#101b1f');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(114,155,153,0.055)'; ctx.lineWidth = 1;
+    const spacing = 48;
+    for (let gx = 0; gx <= W; gx += spacing) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+    for (let gy = 0; gy <= H; gy += spacing) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+    const halo = ctx.createRadialGradient(W * .5, H * .53, 15, W * .5, H * .53, Math.max(W, H) * .68);
+    halo.addColorStop(0, 'rgba(71,130,127,.09)'); halo.addColorStop(1, 'rgba(2,8,11,0)');
+    ctx.fillStyle = halo; ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  function drawOrb() {
+    const ox = orb.x + orb.z * 0.34, oy = orb.y - orb.z * 0.18, r = orb.radius;
+    ctx.save();
+    ctx.shadowColor = 'rgba(90,228,198,.28)'; ctx.shadowBlur = 28;
+    const g = ctx.createRadialGradient(ox - r * .32, oy - r * .4, r * .05, ox, oy, r * 1.18);
+    g.addColorStop(0, '#8de3ce'); g.addColorStop(.16, '#39796f'); g.addColorStop(.55, '#173b3d'); g.addColorStop(.86, '#0c2027'); g.addColorStop(1, 'rgba(4,13,18,.12)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(ox, oy, r, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(156,232,211,.48)'; ctx.lineWidth = 1.1; ctx.beginPath(); ctx.arc(ox, oy, r * .93, -2.2, .82); ctx.stroke();
+    ctx.strokeStyle = 'rgba(179,235,213,.14)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(ox, oy, r * .7, -.2, 2.6); ctx.stroke();
+    ctx.restore();
+  }
+
+  function tri(a, b, c, tint) {
+    const abx = x[b] - x[a], aby = y[b] - y[a], abz = z[b] - z[a];
+    const acx = x[c] - x[a], acy = y[c] - y[a], acz = z[c] - z[a];
+    let nx = aby * acz - abz * acy;
+    let ny = abz * acx - abx * acz;
+    let nz = abx * acy - aby * acx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len < 1e-5) return;
+    nx /= len; ny /= len; nz /= len;
+    if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    const light = clamp(nx * -0.34 + ny * -0.35 + nz * 0.87, 0, 1);
+    const shade = 0.46 + light * 0.68 + tint;
+    const rr = Math.round(clamp(14 + shade * 23, 0, 255));
+    const gg = Math.round(clamp(49 + shade * 82, 0, 255));
+    const bb = Math.round(clamp(62 + shade * 91, 0, 255));
+    ctx.beginPath();
+    ctx.moveTo(projectedX(a), projectedY(a)); ctx.lineTo(projectedX(b), projectedY(b)); ctx.lineTo(projectedX(c), projectedY(c)); ctx.closePath();
+    ctx.fillStyle = `rgb(${rr},${gg},${bb})`; ctx.fill();
+  }
+
+  function drawCloth() {
+    // Each cell is split into two lit triangles. A triangle is omitted as soon as
+    // one of its supporting threads is cut, revealing an actual opening in mesh.
+    for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS - 1; c++) {
+      const tl = idx(r, c), tr = idx(r, c + 1), bl = idx(r + 1, c), br = idx(r + 1, c + 1);
+      const cell = cellIdx(r, c), tint = ((r * 17 + c * 29) % 9) * 0.009;
+      if (((r + c) & 1) === 0) {
+        const d = downMap[cell];
+        if (constraints.alive[hMap[hIdx(r, c)]] && constraints.alive[vMap[vIdx(r, c + 1)]] && constraints.alive[d]) tri(tl, tr, br, tint);
+        if (constraints.alive[vMap[vIdx(r, c)]] && constraints.alive[hMap[hIdx(r + 1, c)]] && constraints.alive[d]) tri(tl, bl, br, tint - .025);
+      } else {
+        const d = upMap[cell];
+        if (constraints.alive[hMap[hIdx(r, c)]] && constraints.alive[vMap[vIdx(r, c)]] && constraints.alive[d]) tri(tl, tr, bl, tint);
+        if (constraints.alive[vMap[vIdx(r, c + 1)]] && constraints.alive[hMap[hIdx(r + 1, c)]] && constraints.alive[d]) tri(tr, br, bl, tint - .025);
+      }
+    }
+    // Fine intact structural fibers add scale without obscuring torn openings.
+    ctx.save(); ctx.lineWidth = 0.62; ctx.strokeStyle = 'rgba(177,232,218,.13)'; ctx.beginPath();
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS - 1; c++) {
+      const ci = hMap[hIdx(r, c)]; if (!constraints.alive[ci]) continue;
+      const a = idx(r, c), b = idx(r, c + 1); ctx.moveTo(projectedX(a), projectedY(a)); ctx.lineTo(projectedX(b), projectedY(b));
+    }
+    for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS; c++) {
+      const ci = vMap[vIdx(r, c)]; if (!constraints.alive[ci]) continue;
+      const a = idx(r, c), b = idx(r + 1, c); ctx.moveTo(projectedX(a), projectedY(a)); ctx.lineTo(projectedX(b), projectedY(b));
+    }
+    ctx.stroke(); ctx.restore();
+    // Small luminous fibers at broken structural ends make fresh tears legible.
+    ctx.save(); ctx.lineWidth = 1.25; ctx.strokeStyle = 'rgba(232,177,116,.52)'; ctx.shadowColor = 'rgba(232,177,116,.36)'; ctx.shadowBlur = 5; ctx.beginPath();
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS - 1; c++) {
+      const ci = hMap[hIdx(r, c)]; if (constraints.alive[ci]) continue;
+      const a = idx(r, c), b = idx(r, c + 1); ctx.moveTo(projectedX(a), projectedY(a)); ctx.lineTo(projectedX(b), projectedY(b));
+    }
+    for (let r = 0; r < ROWS - 1; r++) for (let c = 0; c < COLS; c++) {
+      const ci = vMap[vIdx(r, c)]; if (constraints.alive[ci]) continue;
+      const a = idx(r, c), b = idx(r + 1, c); ctx.moveTo(projectedX(a), projectedY(a)); ctx.lineTo(projectedX(b), projectedY(b));
+    }
+    ctx.stroke(); ctx.restore();
+  }
+
+  function render(now) {
+    const stamp = now * 0.001;
+    if (!lastFrame) lastFrame = stamp;
+    const frameDt = Math.min(0.05, Math.max(0, stamp - lastFrame));
+    lastFrame = stamp; accumulator = Math.min(accumulator + frameDt, FIXED_DT * MAX_STEPS);
+    let steps = 0;
+    while (accumulator >= FIXED_DT && steps < MAX_STEPS) { step(FIXED_DT); accumulator -= FIXED_DT; steps++; }
+    drawBackground(); drawOrb(); drawCloth();
+    requestAnimationFrame(render);
+  }
+
+  resize();
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

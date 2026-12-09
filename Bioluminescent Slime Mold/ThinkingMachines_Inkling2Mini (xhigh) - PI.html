@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mycelium — Bioluminescent Network</title>
+<style>
+  :root { color-scheme: dark; --ink:#d8f7f1; --muted:#83aaa6; --line:rgba(111,224,208,.17); }
+  * { box-sizing:border-box; }
+  html,body { width:100%; height:100%; margin:0; overflow:hidden; background:#02080d; }
+  body { font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; color:var(--ink); }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+  .vignette { position:absolute; inset:0; pointer-events:none; background:radial-gradient(ellipse at 50% 48%,transparent 35%,rgba(0,5,10,.58) 100%); }
+  .panel { position:absolute; z-index:2; top:22px; left:22px; width:min(365px,calc(100vw - 32px)); padding:17px 18px 15px; border:1px solid var(--line); border-radius:12px; background:linear-gradient(145deg,rgba(5,20,25,.91),rgba(4,13,20,.79)); box-shadow:0 12px 45px #0008, inset 0 1px #c5fff30c; backdrop-filter:blur(12px); }
+  .eyebrow { color:#5ae4c4; font-size:9px; letter-spacing:.22em; text-transform:uppercase; margin-bottom:5px; }
+  h1 { margin:0; font-size:18px; letter-spacing:.025em; font-weight:600; }
+  .subtitle { color:#89aaa9; font:11px/1.55 system-ui,sans-serif; margin:5px 0 14px; }
+  .readout { display:flex; gap:0; border-block:1px solid var(--line); padding:10px 0; margin:0 0 12px; }
+  .metric { flex:1; border-right:1px solid var(--line); padding-left:10px; }
+  .metric:first-child { padding-left:0; }
+  .metric:last-child { border:0; }
+  .metric strong { display:block; font-size:15px; color:#cffff3; font-weight:500; }
+  .metric span { display:block; color:#6e9695; font-size:9px; text-transform:uppercase; letter-spacing:.12em; margin-top:3px; }
+  .controls { display:flex; flex-wrap:wrap; gap:6px; }
+  button { border:1px solid rgba(110,200,190,.2); background:#0b2025; color:#a9cbc5; font:10px ui-monospace,monospace; padding:8px 10px; border-radius:6px; cursor:pointer; transition:background .18s,border-color .18s,color .18s; }
+  button:hover { border-color:#4bd9bd88; color:#e0fff7; }
+  button.active { background:#104538; border-color:#45d9aeaa; color:#caffdf; box-shadow:inset 0 0 14px #30c39120; }
+  button.action { color:#d4eee7; }
+  .toolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:11px; }
+  .speed { display:flex; align-items:center; gap:8px; color:#719796; font-size:9px; letter-spacing:.08em; }
+  input[type=range] { width:93px; accent-color:#49d9b4; }
+  .instructions { margin-top:11px; color:#789a99; font:10px/1.55 system-ui,sans-serif; }
+  .instructions b { color:#b6ddd4; font-weight:500; }
+  .mode-label { color:#52cdb4; }
+  .signature { position:absolute; right:22px; bottom:17px; z-index:2; color:#73949280; font-size:9px; letter-spacing:.16em; text-transform:uppercase; pointer-events:none; }
+  @media(max-width:520px) { .panel { top:10px; left:10px; padding:13px; } .subtitle { margin-bottom:9px; } .instructions { font-size:9px; } .signature { right:12px; bottom:10px; } }
+</style>
+</head>
+<body>
+<canvas id="world" aria-label="Interactive slime mold network simulation"></canvas>
+<div class="vignette"></div>
+<section class="panel" aria-label="Simulation controls">
+  <div class="eyebrow">Field study 07 / living computation</div>
+  <h1>Mycelium <span style="color:#58d6b6">//</span> transport</h1>
+  <p class="subtitle">Local agents sense, reinforce, and let go. A living network with no map.</p>
+  <div class="readout">
+    <div class="metric"><strong id="agentReadout">7,200</strong><span>agents</span></div>
+    <div class="metric"><strong id="foodReadout">3</strong><span>nutrients</span></div>
+    <div class="metric"><strong id="stateReadout">seeking</strong><span>field state</span></div>
+  </div>
+  <div class="controls" role="group" aria-label="Pointer tool">
+    <button id="foodTool" class="active" type="button">＋ nutrient</button>
+    <button id="wallTool" type="button">▧ barrier</button>
+    <button id="eraseTool" type="button">⌫ erase</button>
+    <button id="pauseButton" class="action" type="button">Ⅱ pause</button>
+    <button id="resetButton" class="action" type="button">↺ reset</button>
+  </div>
+  <div class="toolbar">
+    <div class="speed"><span>DRIFT</span><input id="speedControl" type="range" min="0.55" max="1.5" step="0.05" value="1"><span id="speedLabel">1.00×</span></div>
+    <span class="mode-label" id="modeLabel">tool: nutrient</span>
+  </div>
+  <div class="instructions"><b>Click</b> to seed food · <b>right-click</b> a node to remove it. Select barrier and drag to block flow; erase to clear. Trails fade and reorganize when conditions change.</div>
+</section>
+<div class="signature">Pseudomonas-inspired / emergent rules</div>
+<script>
+(() => {
+  'use strict';
+
+  // A modest spatial field keeps the per-frame diffusion pass cheap; agents are
+  // stored in typed arrays so thousands can be updated without object churn.
+  const GW = 270, GH = 170, SIZE = GW * GH;
+  const AGENT_COUNT = 7200;
+  const trailA = new Float32Array(SIZE);
+  const trailB = new Float32Array(SIZE);
+  const scent = new Float32Array(SIZE);
+  const obstacle = new Uint8Array(SIZE);
+  const pixels = new Uint8ClampedArray(SIZE * 4);
+  const fieldCanvas = document.createElement('canvas');
+  fieldCanvas.width = GW; fieldCanvas.height = GH;
+  const fieldCtx = fieldCanvas.getContext('2d', { alpha:true });
+  const fieldImage = fieldCtx.createImageData(GW, GH);
+  const output = document.getElementById('world');
+  const ctx = output.getContext('2d', { alpha:false });
+
+  let trail = trailA, nextTrail = trailB;
+  let width = 1, height = 1, dpr = 1;
+  let running = true, speed = 1, tool = 'food';
+  let painting = false, lastPaintX = -1, lastPaintY = -1;
+  let lastFrame = performance.now(), accumulator = 0, frameCounter = 0;
+  let nodes = [];
+  const ax = new Float32Array(AGENT_COUNT);
+  const ay = new Float32Array(AGENT_COUNT);
+  const heading = new Float32Array(AGENT_COUNT);
+  const turnAngle = 0.43, sensorDistance = 4.7;
+  const diffusion = 0.14, decay = 0.989;
+
+  // Three starting food patches encourage exploration without specifying routes.
+  function initialNodes() {
+    nodes = [
+      { x: GW * 0.31, y: GH * 0.35 },
+      { x: GW * 0.67, y: GH * 0.39 },
+      { x: GW * 0.49, y: GH * 0.70 }
+    ];
+    rebuildScent();
+  }
+
+  function seedAgents() {
+    for (let i = 0; i < AGENT_COUNT; i++) {
+      // Start in a broad central colony; no agent is assigned a destination.
+      ax[i] = GW * (0.16 + Math.random() * 0.68);
+      ay[i] = GH * (0.14 + Math.random() * 0.72);
+      heading[i] = Math.random() * Math.PI * 2;
+    }
+  }
+
+  // Nutrient scent is an ephemeral radial cue. Trail itself remains the shared,
+  // persistent-but-decaying memory that agents reinforce through deposition.
+  function rebuildScent() {
+    scent.fill(0);
+    const radius = 21, radiusSq = radius * radius;
+    for (let n = 0; n < nodes.length; n++) {
+      const node = nodes[n];
+      const minX = Math.max(0, Math.floor(node.x - radius));
+      const maxX = Math.min(GW - 1, Math.ceil(node.x + radius));
+      const minY = Math.max(0, Math.floor(node.y - radius));
+      const maxY = Math.min(GH - 1, Math.ceil(node.y + radius));
+      for (let y = minY; y <= maxY; y++) {
+        const dy = y - node.y;
+        for (let x = minX; x <= maxX; x++) {
+          const idx = y * GW + x;
+          if (obstacle[idx]) continue;
+          const dx = x - node.x, d2 = dx * dx + dy * dy;
+          if (d2 < radiusSq) {
+            const value = 0.92 * (1 - Math.sqrt(d2) / radius);
+            if (value > scent[idx]) scent[idx] = value;
+          }
+        }
+      }
+    }
+  }
+
+  function sampleField(x, y) {
+    const ix = Math.max(0, Math.min(GW - 1, Math.floor(x)));
+    const iy = Math.max(0, Math.min(GH - 1, Math.floor(y)));
+    if (obstacle[iy * GW + ix]) return -0.18;
+    const x0 = ix, y0 = iy;
+    const x1 = Math.min(GW - 1, x0 + 1), y1 = Math.min(GH - 1, y0 + 1);
+    const fx = Math.max(0, Math.min(1, x - x0));
+    const fy = Math.max(0, Math.min(1, y - y0));
+    const i00 = y0 * GW + x0, i10 = y0 * GW + x1;
+    const i01 = y1 * GW + x0, i11 = y1 * GW + x1;
+    const a = trail[i00] + scent[i00] * 0.78;
+    const b = trail[i10] + scent[i10] * 0.78;
+    const c = trail[i01] + scent[i01] * 0.78;
+    const d = trail[i11] + scent[i11] * 0.78;
+    return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+  }
+
+  function simulateAgents() {
+    for (let i = 0; i < AGENT_COUNT; i++) {
+      let x = ax[i], y = ay[i], angle = heading[i];
+      const ca = Math.cos(angle), sa = Math.sin(angle);
+      const leftAngle = angle - 0.66, rightAngle = angle + 0.66;
+      const cf = ca * sensorDistance, sf = sa * sensorDistance;
+      const cl = Math.cos(leftAngle) * sensorDistance, sl = Math.sin(leftAngle) * sensorDistance;
+      const cr = Math.cos(rightAngle) * sensorDistance, sr = Math.sin(rightAngle) * sensorDistance;
+      const forward = sampleField(x + cf, y + sf);
+      const left = sampleField(x + cl, y + sl);
+      const right = sampleField(x + cr, y + sr);
+      const strongest = Math.max(forward, left, right);
+
+      // Three-sensor chemotaxis: turn toward the strongest trail/scent reading;
+      // near ties use small random steering so exploration remains continuous.
+      if (strongest < 0.018) {
+        angle += (Math.random() - 0.5) * 0.34;
+      } else if (forward >= left && forward >= right) {
+        angle += (Math.random() - 0.5) * 0.075;
+      } else if (left > right) {
+        angle -= turnAngle;
+      } else {
+        angle += turnAngle;
+      }
+      angle += (Math.random() - 0.5) * 0.035;
+
+      const nx = x + Math.cos(angle) * 0.82;
+      const ny = y + Math.sin(angle) * 0.82;
+      if (nx < 1 || nx >= GW - 1) angle = Math.PI - angle;
+      if (ny < 1 || ny >= GH - 1) angle = -angle;
+      const mx = Math.max(1, Math.min(GW - 2, Math.floor(x + Math.cos(angle) * 0.82)));
+      const my = Math.max(1, Math.min(GH - 2, Math.floor(y + Math.sin(angle) * 0.82)));
+      const target = my * GW + mx;
+      if (obstacle[target]) {
+        // Impassable cells reflect agents and immediately erase deposits that
+        // might otherwise appear underneath a newly painted barrier.
+        angle += Math.random() < 0.5 ? Math.PI * 0.62 : -Math.PI * 0.62;
+      } else {
+        x += Math.cos(angle) * 0.82;
+        y += Math.sin(angle) * 0.82;
+        x = Math.max(1, Math.min(GW - 2, x));
+        y = Math.max(1, Math.min(GH - 2, y));
+        const cell = (y | 0) * GW + (x | 0);
+        if (!obstacle[cell]) trail[cell] = Math.min(1.35, trail[cell] + 0.115);
+      }
+      ax[i] = x; ay[i] = y; heading[i] = angle;
+    }
+  }
+
+  function diffuseTrail() {
+    // A stable local stencil averages valid neighbors, then applies explicit
+    // decay; obstacle cells are excluded, so trails cannot diffuse through walls.
+    for (let y = 0; y < GH; y++) {
+      const row = y * GW;
+      for (let x = 0; x < GW; x++) {
+        const idx = row + x;
+        if (obstacle[idx]) { nextTrail[idx] = 0; continue; }
+        const center = trail[idx];
+        let sum = 0, count = 0, n;
+        if (x > 0 && !obstacle[idx - 1]) { sum += trail[idx - 1]; count++; }
+        if (x < GW - 1 && !obstacle[idx + 1]) { sum += trail[idx + 1]; count++; }
+        if (y > 0 && !obstacle[idx - GW]) { sum += trail[idx - GW]; count++; }
+        if (y < GH - 1 && !obstacle[idx + GW]) { sum += trail[idx + GW]; count++; }
+        n = count ? sum / count : center;
+        const value = ((1 - diffusion) * center + diffusion * n) * decay;
+        nextTrail[idx] = value < 0.0012 ? 0 : Math.min(1.35, value);
+      }
+    }
+    const old = trail; trail = nextTrail; nextTrail = old;
+  }
+
+  const lut = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let r, g, b;
+    if (t < 0.42) {
+      const q = t / 0.42;
+      r = 4 + 2 * q; g = 39 + 164 * q; b = 56 + 151 * q;
+    } else if (t < 0.78) {
+      const q = (t - 0.42) / 0.36;
+      r = 6 + 84 * q; g = 203 + 50 * q; b = 207 - 96 * q;
+    } else {
+      const q = (t - 0.78) / 0.22;
+      r = 90 + 153 * q; g = 253; b = 111 + 119 * q;
+    }
+    lut[i * 4] = r; lut[i * 4 + 1] = g; lut[i * 4 + 2] = b;
+    lut[i * 4 + 3] = t < 0.035 ? 0 : Math.min(238, 65 + t * 218);
+  }
+
+  function renderField() {
+    for (let i = 0, p = 0; i < SIZE; i++, p += 4) {
+      if (obstacle[i]) {
+        pixels[p] = 27; pixels[p + 1] = 54; pixels[p + 2] = 69; pixels[p + 3] = 228;
+      } else {
+        const v = trail[i];
+        const q = Math.max(0, Math.min(255, Math.floor(Math.sqrt(v / 1.35) * 255)));
+        const k = q * 4;
+        pixels[p] = lut[k]; pixels[p + 1] = lut[k + 1];
+        pixels[p + 2] = lut[k + 2]; pixels[p + 3] = lut[k + 3];
+      }
+    }
+    fieldImage.data.set(pixels);
+    fieldCtx.putImageData(fieldImage, 0, 0);
+  }
+
+  function resize() {
+    width = window.innerWidth; height = window.innerHeight;
+    dpr = Math.min(1.7, window.devicePixelRatio || 1);
+    output.width = Math.max(1, Math.floor(width * dpr));
+    output.height = Math.max(1, Math.floor(height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+  }
+
+  function paintScene() {
+    ctx.fillStyle = '#02080d';
+    ctx.fillRect(0, 0, width, height);
+    // Blurred pass makes reinforced trails bloom; the sharp pass retains the
+    // narrow vein structure and lets density itself control visual intensity.
+    ctx.save(); ctx.globalAlpha = 0.48; ctx.filter = 'blur(8px)';
+    ctx.drawImage(fieldCanvas, 0, 0, width, height); ctx.restore();
+    ctx.drawImage(fieldCanvas, 0, 0, width, height);
+
+    // A small sample of agents is rendered as moving pinpricks, not as the
+    // network itself; the shared field remains the dominant visual layer.
+    ctx.save(); ctx.globalAlpha = 0.27; ctx.fillStyle = '#baffdf';
+    ctx.beginPath();
+    for (let i = 0; i < AGENT_COUNT; i += 15) {
+      ctx.rect(ax[i] / GW * width, ay[i] / GH * height, 1.15, 1.15);
+    }
+    ctx.fill(); ctx.restore();
+
+    for (let i = 0; i < nodes.length; i++) {
+      const x = nodes[i].x / GW * width, y = nodes[i].y / GH * height;
+      const radius = Math.max(5, Math.min(8, Math.min(width / GW, height / GH) * 6));
+      const glow = ctx.createRadialGradient(x, y, 1, x, y, radius * 3.5);
+      glow.addColorStop(0, 'rgba(202,255,178,.76)');
+      glow.addColorStop(.22, 'rgba(98,255,179,.28)');
+      glow.addColorStop(1, 'rgba(58,227,182,0)');
+      ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(x, y, radius * 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#d9ffaf'; ctx.beginPath(); ctx.arc(x, y, radius * .47, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(165,255,201,.58)'; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+
+  function updateReadout() {
+    document.getElementById('agentReadout').textContent = AGENT_COUNT.toLocaleString();
+    document.getElementById('foodReadout').textContent = String(nodes.length);
+    const avg = trail.reduce((sum, value) => sum + value, 0) / SIZE;
+    document.getElementById('stateReadout').textContent = nodes.length === 0 ? 'exploring' : avg > 0.12 ? 'reinforcing' : 'seeking';
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, (now - lastFrame) / 1000);
+    lastFrame = now;
+    if (running) {
+      accumulator += dt * speed;
+      let steps = 0;
+      while (accumulator >= 1 / 60 && steps < 2) {
+        simulateAgents(); diffuseTrail();
+        accumulator -= 1 / 60; steps++;
+      }
+      if (steps === 2) accumulator = Math.min(accumulator, 1 / 60);
+    }
+    renderField(); paintScene();
+    if (++frameCounter % 12 === 0) updateReadout();
+    requestAnimationFrame(frame);
+  }
+
+  function pointerCell(event) {
+    const rect = output.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(GW - 1, (event.clientX - rect.left) / rect.width * GW)),
+      y: Math.max(0, Math.min(GH - 1, (event.clientY - rect.top) / rect.height * GH))
+    };
+  }
+
+  function addNutrient(x, y) {
+    if (nodes.length >= 8) return;
+    nodes.push({ x, y }); rebuildScent(); updateReadout();
+  }
+
+  function removeNearestNutrient(x, y, maxDistance = 7) {
+    let chosen = -1, best = maxDistance * maxDistance;
+    for (let i = 0; i < nodes.length; i++) {
+      const dx = nodes[i].x - x, dy = nodes[i].y - y, d2 = dx * dx + dy * dy;
+      if (d2 < best) { best = d2; chosen = i; }
+    }
+    if (chosen >= 0) { nodes.splice(chosen, 1); rebuildScent(); updateReadout(); }
+  }
+
+  function brush(x, y, erase) {
+    const cx = Math.floor(x), cy = Math.floor(y), radius = 2;
+    for (let yy = Math.max(0, cy - radius); yy <= Math.min(GH - 1, cy + radius); yy++) {
+      for (let xx = Math.max(0, cx - radius); xx <= Math.min(GW - 1, cx + radius); xx++) {
+        const dx = xx - cx, dy = yy - cy;
+        if (dx * dx + dy * dy > radius * radius + 1) continue;
+        const idx = yy * GW + xx;
+        obstacle[idx] = erase ? 0 : 1;
+        if (!erase) { trail[idx] = 0; nextTrail[idx] = 0; }
+      }
+    }
+  }
+
+  function paintSegment(x, y) {
+    if (lastPaintX < 0) { brush(x, y, tool === 'erase'); }
+    else {
+      const dx = x - lastPaintX, dy = y - lastPaintY;
+      const count = Math.max(1, Math.ceil(Math.hypot(dx, dy) * 1.4));
+      for (let i = 1; i <= count; i++) {
+        const t = i / count;
+        brush(lastPaintX + dx * t, lastPaintY + dy * t, tool === 'erase');
+      }
+    }
+    lastPaintX = x; lastPaintY = y;
+  }
+
+  function setTool(value) {
+    tool = value;
+    document.getElementById('foodTool').classList.toggle('active', tool === 'food');
+    document.getElementById('wallTool').classList.toggle('active', tool === 'wall');
+    document.getElementById('eraseTool').classList.toggle('active', tool === 'erase');
+    document.getElementById('modeLabel').textContent = 'tool: ' + (tool === 'food' ? 'nutrient' : tool === 'wall' ? 'barrier' : 'erase');
+  }
+
+  output.addEventListener('pointerdown', event => {
+    if (event.button === 2) { const p = pointerCell(event); removeNearestNutrient(p.x, p.y); event.preventDefault(); return; }
+    if (event.button !== 0) return;
+    const p = pointerCell(event);
+    if (tool === 'food') addNutrient(p.x, p.y);
+    else {
+      painting = true; lastPaintX = lastPaintY = -1;
+      output.setPointerCapture(event.pointerId);
+      paintSegment(p.x, p.y);
+    }
+  });
+  output.addEventListener('pointermove', event => {
+    if (!painting) return;
+    const p = pointerCell(event); paintSegment(p.x, p.y);
+    rebuildScent();
+  });
+  function endPaint() {
+    if (!painting) return;
+    painting = false; lastPaintX = lastPaintY = -1; rebuildScent();
+  }
+  output.addEventListener('pointerup', endPaint);
+  output.addEventListener('pointercancel', endPaint);
+  output.addEventListener('contextmenu', event => event.preventDefault());
+
+  document.getElementById('foodTool').addEventListener('click', () => setTool('food'));
+  document.getElementById('wallTool').addEventListener('click', () => setTool('wall'));
+  document.getElementById('eraseTool').addEventListener('click', () => setTool('erase'));
+  document.getElementById('pauseButton').addEventListener('click', event => {
+    running = !running; event.currentTarget.textContent = running ? 'Ⅱ pause' : '▶ resume';
+  });
+  document.getElementById('resetButton').addEventListener('click', () => {
+    trail.fill(0); nextTrail.fill(0); obstacle.fill(0);
+    initialNodes(); seedAgents(); accumulator = 0;
+  });
+  document.getElementById('speedControl').addEventListener('input', event => {
+    speed = Number(event.currentTarget.value);
+    document.getElementById('speedLabel').textContent = speed.toFixed(2) + '×';
+  });
+  window.addEventListener('resize', resize);
+
+  resize(); initialNodes(); seedAgents(); updateReadout();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

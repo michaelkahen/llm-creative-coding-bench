@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EMBER / combustion study</title>
+<style>
+  :root { color-scheme: dark; --ink:#e8e7e3; --muted:#a7a8aa; --line:rgba(230,230,220,.14); }
+  * { box-sizing:border-box; }
+  html,body { width:100%; height:100%; margin:0; overflow:hidden; background:#08090d; color:var(--ink); font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  body { background:radial-gradient(ellipse at 50% 78%,#17151a 0%,#0b0c11 54%,#07080b 100%); }
+  #scene { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:crosshair; }
+  .topbar { position:fixed; z-index:2; inset:0 0 auto; display:flex; align-items:flex-start; justify-content:space-between; padding:24px 30px; pointer-events:none; }
+  .brand { display:flex; align-items:center; gap:13px; }
+  .mark { width:10px; height:10px; border-radius:50%; background:#ff8a32; box-shadow:0 0 16px #ff612b,0 0 34px #df3a20; }
+  h1 { margin:0; font-size:13px; letter-spacing:.22em; font-weight:650; }
+  .sub { margin-top:5px; color:var(--muted); font-size:10px; letter-spacing:.12em; text-transform:uppercase; }
+  .readout { text-align:right; color:#d8d5d0; font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.02em; text-shadow:0 1px 8px #000; }
+  .readout span { color:#ffb65d; }
+  .panel { position:fixed; z-index:2; left:50%; bottom:23px; transform:translateX(-50%); padding:9px; display:flex; align-items:center; gap:6px; border:1px solid var(--line); border-radius:12px; background:rgba(12,13,17,.78); backdrop-filter:blur(14px); box-shadow:0 8px 32px #0007; }
+  button { appearance:none; border:1px solid transparent; border-radius:8px; background:transparent; color:#c9c9c7; padding:9px 12px; font:11px/1 ui-sans-serif,system-ui,sans-serif; cursor:pointer; white-space:nowrap; transition:background .16s,border-color .16s,color .16s; }
+  button:hover { background:#ffffff0d; color:white; }
+  button.active { background:#f1883b1c; border-color:#f1883b66; color:#ffd09b; }
+  button.action { color:#ffe3c3; background:#ef78301e; border-color:#ef783044; }
+  button.utility { border-left:1px solid var(--line); border-radius:0; margin-left:3px; padding-left:15px; }
+  .divider { height:22px; width:1px; margin:0 3px; background:var(--line); }
+  .help { position:fixed; z-index:1; left:30px; bottom:31px; color:#a6a6a4; font-size:10px; line-height:1.7; letter-spacing:.015em; text-shadow:0 1px 6px #000; }
+  .help b { color:#dedbd5; font-weight:550; }
+  @media(max-width:700px) {
+    .topbar { padding:17px 17px; }
+    .panel { bottom:12px; max-width:calc(100% - 18px); flex-wrap:wrap; justify-content:center; }
+    button { padding:9px 9px; }
+    .help { left:16px; bottom:87px; font-size:9px; }
+    .readout { font-size:9px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="scene" aria-label="Interactive field of fire and rising smoke"></canvas>
+<header class="topbar">
+  <div class="brand"><i class="mark"></i><div><h1>EMBER / 01</h1><div class="sub">Combustion field study</div></div></div>
+  <div class="readout"><div>FIELD: <span id="stateValue">LIVE</span></div><div>WIND: <span id="windValue">0.0</span> · FUEL: <span id="fuelValue">0%</span></div></div>
+</header>
+<div class="help"><b>Ignite:</b> click / drag · <b>Fuel:</b> add a fresh pocket · <b>Barrier:</b> draw / Shift erase<br><b>Gust:</b> impulse wind · right-click adds fuel</div>
+<nav class="panel" aria-label="Simulation controls">
+  <button class="mode active" data-mode="ignite">Ignite</button>
+  <button class="mode" data-mode="fuel">Add fuel</button>
+  <button class="mode" data-mode="barrier">Barrier</button>
+  <button class="action" id="gust">Gust ↗</button>
+  <i class="divider"></i>
+  <button class="utility" id="pause">Pause</button>
+  <button id="reset">Reset</button>
+</nav>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const stateValue = document.getElementById('stateValue');
+  const windValue = document.getElementById('windValue');
+  const fuelValue = document.getElementById('fuelValue');
+  const W = 160, H = 96, N = W * H;
+  const temp = new Float32Array(N), tempAdv = new Float32Array(N), tempNext = new Float32Array(N);
+  const fuel = new Float32Array(N), smoke = new Float32Array(N), smokeAdv = new Float32Array(N), smokeNext = new Float32Array(N);
+  const flowX = new Float32Array(N), flowY = new Float32Array(N);
+  const solid = new Uint8Array(N), variation = new Float32Array(N);
+  const pixels = new Uint8ClampedArray(N * 4);
+  const simCanvas = document.createElement('canvas');
+  simCanvas.width = W; simCanvas.height = H;
+  const simCtx = simCanvas.getContext('2d', { alpha: false });
+  const image = simCtx.createImageData(W, H);
+  const FIXED_DT = 1 / 30;
+  let width = 1, height = 1, dpr = 1, running = true, mode = 'ignite';
+  let simTime = 0, accumulator = 0, wind = 0, gust = 0, readoutTimer = 0, initialFuel = 1;
+  let dragging = false, dragButton = 0, lastGX = 0, lastGY = 0, eraseBarrier = false;
+  let previousFrame = 0;
+
+  // Seed a lightweight, reproducible variation field; randomness changes the burn texture without per-cell frame allocations.
+  let seed = 847219;
+  function random() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+  function resetSimulation() {
+    temp.fill(0); tempAdv.fill(0); tempNext.fill(0);
+    fuel.fill(0); smoke.fill(0); smokeAdv.fill(0); smokeNext.fill(0); solid.fill(0);
+    for (let i = 0; i < N; i++) variation[i] = 0.82 + random() * 0.36;
+    // A finite, irregular bed of fuel gives the simulation a real ignition source and room to evolve.
+    for (let y = H - 25; y < H - 2; y++) {
+      const depth = (y - (H - 25)) / 23;
+      for (let x = 17; x < W - 17; x++) {
+        const center = 0.55 + 0.45 * Math.sin(Math.PI * (x - 17) / (W - 34));
+        const ragged = 0.76 + random() * 0.48;
+        const band = Math.max(0, 1 - Math.abs(depth - 0.65) * 0.62);
+        fuel[y * W + x] = Math.max(0, (0.38 + center * 0.9) * band * ragged);
+      }
+    }
+    // Several warm pockets seed a broad flame front; all subsequent motion comes from the fields.
+    for (let x = 38; x <= 122; x += 21) {
+      const y = H - 4 - Math.floor(random() * 3);
+      const i = y * W + x;
+      temp[i] = 1.05 + random() * 0.25;
+      smoke[i] = 0.12;
+    }
+    // Smoldering embers establish a connected source along the bottom fuel bed.
+    for (let x = 45; x < 116; x += 3) {
+      const i = (H - 5) * W + x;
+      temp[i] = Math.max(temp[i], 0.55 + random() * 0.35);
+    }
+    initialFuel = 0;
+    for (let i = 0; i < N; i++) initialFuel += fuel[i];
+    simTime = 0; accumulator = 0; wind = 0; gust = 0;
+  }
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    width = Math.max(1, window.innerWidth); height = Math.max(1, window.innerHeight);
+    canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+    canvas.style.width = width + 'px'; canvas.style.height = height + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize, { passive:true }); resize(); resetSimulation();
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  // Bilinear interpolation ignores solid samples so values cannot diffuse through a drawn wall.
+  function sample(field, x, y, fallback) {
+    const x0 = Math.floor(x), y0 = Math.floor(y);
+    const x1 = Math.min(W - 1, x0 + 1), y1 = Math.min(H - 1, y0 + 1);
+    const fx = x - x0, fy = y - y0;
+    let sum = 0, weight = 0, i, w;
+    i = y0 * W + x0; w = (1 - fx) * (1 - fy); if (!solid[i]) { sum += field[i] * w; weight += w; }
+    i = y0 * W + x1; w = fx * (1 - fy); if (!solid[i]) { sum += field[i] * w; weight += w; }
+    i = y1 * W + x0; w = (1 - fx) * fy; if (!solid[i]) { sum += field[i] * w; weight += w; }
+    i = y1 * W + x1; w = fx * fy; if (!solid[i]) { sum += field[i] * w; weight += w; }
+    return weight > 0.0001 ? sum / weight : fallback;
+  }
+  function neighbor(field, i) { return solid[i] ? 0 : field[i]; }
+
+  function step(dt) {
+    simTime += dt;
+    const targetWind = 1.05 * Math.sin(simTime * 0.19) + 0.48 * Math.sin(simTime * 0.071 + 1.3);
+    wind += (targetWind - wind) * (1 - Math.exp(-dt * 0.65));
+    gust *= Math.exp(-dt * 0.8);
+
+    // A coherent drifting wind is perturbed smoothly in space; hot, smoky cells rise by buoyancy.
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const i = row + x;
+        if (solid[i]) { flowX[i] = 0; flowY[i] = 0; continue; }
+        const t = temp[i], s = smoke[i];
+        let vx = wind + gust + 1.1 * Math.sin(y * 0.105 + simTime * 0.68 + Math.sin(x * 0.037)) + 0.38 * Math.cos(x * 0.083 - y * 0.09 + simTime * 0.43);
+        let vy = -0.42 - t * 5.9 - s * 1.05 + 0.42 * Math.sin(x * 0.076 + simTime * 0.52 + y * 0.031);
+        // Deflect flow along nearby barriers rather than carrying the plume through them.
+        if (x > 0 && solid[i - 1]) vx += 1.35;
+        if (x < W - 1 && solid[i + 1]) vx -= 1.35;
+        if (y > 0 && solid[i - W] && vy < 0) { vx += 1.1 * Math.sin(x * 0.73); vy *= -0.12; }
+        flowX[i] = clamp(vx, -5.5, 5.5);
+        flowY[i] = clamp(vy, -10.5, 1.5);
+      }
+    }
+
+    // Semi-Lagrangian backtracing is unconditionally stable at this timestep and preserves smooth plumes.
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const i = row + x;
+        if (solid[i] || y === 0) { tempAdv[i] = 0; smokeAdv[i] = 0; continue; }
+        const bx = clamp(x - flowX[i] * dt, 0, W - 1);
+        const by = clamp(y - flowY[i] * dt, 0, H - 1);
+        tempAdv[i] = sample(temp, bx, by, temp[i]);
+        smokeAdv[i] = sample(smoke, bx, by, smoke[i]);
+      }
+    }
+
+    // A small four-neighbor diffusion pass softens the advected fields; decay and caps prevent runaway heat/smoke.
+    const tDamp = Math.exp(-0.62 * dt), sDamp = Math.exp(-0.16 * dt);
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const i = row + x;
+        if (solid[i] || y === 0) { tempNext[i] = 0; smokeNext[i] = 0; continue; }
+        const centerT = tempAdv[i], centerS = smokeAdv[i];
+        let lapT = 0, lapS = 0, count = 0, j;
+        if (x > 0) { j = i - 1; if (!solid[j]) { lapT += tempAdv[j] - centerT; lapS += smokeAdv[j] - centerS; count++; } }
+        if (x < W - 1) { j = i + 1; if (!solid[j]) { lapT += tempAdv[j] - centerT; lapS += smokeAdv[j] - centerS; count++; } }
+        if (y > 0) { j = i - W; if (!solid[j]) { lapT += tempAdv[j] - centerT; lapS += smokeAdv[j] - centerS; count++; } }
+        if (y < H - 1) { j = i + W; if (!solid[j]) { lapT += tempAdv[j] - centerT; lapS += smokeAdv[j] - centerS; count++; } }
+        let t = clamp((centerT + 0.055 * lapT) * tDamp, 0, 2.2);
+        let s = clamp((centerS + 0.075 * lapS) * sDamp, 0, 2.8);
+        const available = fuel[i];
+        if (available > 0.001 && t > 0.235) {
+          // Oxidation consumes local fuel, releases heat, and emits smoke only above the ignition threshold.
+          const activity = clamp((t - 0.235) / 1.15, 0, 1.25);
+          const burn = Math.min(available, (0.055 + 0.31 * activity) * variation[i] * dt);
+          fuel[i] = Math.max(0, available - burn);
+          t = Math.min(2.2, t + burn * 5.0);
+          s = Math.min(2.8, s + burn * 5.4);
+        }
+        tempNext[i] = t; smokeNext[i] = s;
+      }
+    }
+    temp.set(tempNext); smoke.set(smokeNext);
+  }
+
+  function render() {
+    for (let y = 0; y < H; y++) {
+      const row = y * W;
+      for (let x = 0; x < W; x++) {
+        const i = row + x, p = i * 4;
+        if (solid[i]) {
+          const edge = (x > 0 && !solid[i - 1]) || (x < W - 1 && !solid[i + 1]) || (y > 0 && !solid[i - W]) || (y < H - 1 && !solid[i + W]);
+          pixels[p] = edge ? 67 : 17; pixels[p + 1] = edge ? 54 : 19; pixels[p + 2] = edge ? 51 : 25; pixels[p + 3] = 255; continue;
+        }
+        const t = temp[i], s = smoke[i];
+        let fr = 0, fg = 0, fb = 0, a = 0;
+        // Piecewise black→red→orange→yellow→white thermal palette.
+        if (t > 0.035) {
+          const q = clamp(t / 1.65, 0, 1);
+          if (q < 0.24) { const u = q / 0.24; fr = 120 + 115 * u; fg = 5 + 27 * u; fb = 4 + 2 * u; }
+          else if (q < 0.56) { const u = (q - 0.24) / 0.32; fr = 235 + 20 * u; fg = 32 + 112 * u; fb = 6 + 2 * u; }
+          else if (q < 0.83) { const u = (q - 0.56) / 0.27; fr = 255; fg = 144 + 91 * u; fb = 8 + 25 * u; }
+          else { const u = (q - 0.83) / 0.17; fr = 255; fg = 235 + 20 * u; fb = 33 + 222 * u; }
+          a = clamp(t * 1.38, 0, 0.96);
+        }
+        let r = 5 + fr * a, g = 6 + fg * a, b = 11 + fb * a;
+        // Smoke overlays the thermal field, warm at its base and cool charcoal as it rises.
+        const sa = clamp(s * 0.22, 0, 0.56);
+        if (sa > 0) {
+          const heightTint = clamp((H - y) / H, 0, 1);
+          const sr = 67 + 24 * (1 - heightTint), sg = 72 + 17 * heightTint, sb = 79 + 25 * heightTint;
+          r = r * (1 - sa) + sr * sa; g = g * (1 - sa) + sg * sa; b = b * (1 - sa) + sb * sa;
+        }
+        pixels[p] = r; pixels[p + 1] = g; pixels[p + 2] = b; pixels[p + 3] = 255;
+      }
+    }
+    image.data.set(pixels); simCtx.putImageData(image, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = 1;
+    // Soft duplicate pass creates a restrained glow, followed by the sharp field for legible flame structure.
+    ctx.filter = 'blur(17px)'; ctx.globalAlpha = 0.28; ctx.drawImage(simCanvas, 0, 0, width, height);
+    ctx.filter = 'none'; ctx.globalAlpha = 1; ctx.drawImage(simCanvas, 0, 0, width, height);
+    ctx.globalAlpha = 1;
+    const vignette = ctx.createRadialGradient(width * 0.5, height * 0.59, Math.min(width, height) * 0.16, width * 0.5, height * 0.59, Math.max(width, height) * 0.72);
+    vignette.addColorStop(0, 'rgba(0,0,0,0)'); vignette.addColorStop(1, 'rgba(0,0,0,.39)');
+    ctx.fillStyle = vignette; ctx.fillRect(0, 0, width, height);
+  }
+
+  function pointerGrid(event) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: clamp((event.clientX - rect.left) / rect.width * W, 0, W - 1), y: clamp((event.clientY - rect.top) / rect.height * H, 0, H - 1) };
+  }
+  function stamp(gx, gy, activeMode, erase) {
+    const radius = activeMode === 'barrier' ? 2.6 : (activeMode === 'fuel' ? 4.0 : 3.3);
+    const cx = Math.round(gx), cy = Math.round(gy), r2 = radius * radius;
+    const minX = Math.max(0, Math.floor(cx - radius)), maxX = Math.min(W - 1, Math.ceil(cx + radius));
+    const minY = Math.max(0, Math.floor(cy - radius)), maxY = Math.min(H - 1, Math.ceil(cy + radius));
+    for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
+      const dx = x - cx, dy = y - cy, d2 = dx * dx + dy * dy;
+      if (d2 > r2) continue;
+      const i = y * W + x, falloff = 1 - d2 / r2;
+      if (activeMode === 'barrier') {
+        if (erase) { solid[i] = 0; fuel[i] = Math.max(fuel[i], 0.25); }
+        else { solid[i] = 1; temp[i] = 0; smoke[i] = 0; tempAdv[i] = 0; smokeAdv[i] = 0; tempNext[i] = 0; smokeNext[i] = 0; fuel[i] = 0; }
+      } else if (solid[i]) continue;
+      else if (activeMode === 'fuel') {
+        fuel[i] = Math.min(2.2, fuel[i] + 0.62 * falloff + 0.08);
+        temp[i] = Math.min(2.2, temp[i] + 0.06 * falloff);
+      } else {
+        // Ignition brush supplies a little kindling where needed, then raises temperature past ignition.
+        fuel[i] = Math.max(fuel[i], 0.34 + 0.16 * falloff);
+        temp[i] = Math.max(temp[i], 1.18 + 0.22 * falloff);
+        smoke[i] = Math.max(smoke[i], 0.1);
+      }
+    }
+  }
+  function applyStroke(gx, gy, erase) {
+    const dx = gx - lastGX, dy = gy - lastGY, distance = Math.sqrt(dx * dx + dy * dy);
+    const steps = Math.max(1, Math.ceil(distance / 1.5));
+    for (let n = 1; n <= steps; n++) stamp(lastGX + dx * n / steps, lastGY + dy * n / steps, mode, erase);
+    lastGX = gx; lastGY = gy;
+  }
+  canvas.addEventListener('pointerdown', event => {
+    event.preventDefault(); canvas.setPointerCapture(event.pointerId);
+    const point = pointerGrid(event); dragging = true; dragButton = event.button;
+    eraseBarrier = event.shiftKey;
+    if (event.button === 2) stamp(point.x, point.y, 'fuel', false);
+    else stamp(point.x, point.y, mode, eraseBarrier);
+    lastGX = point.x; lastGY = point.y;
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!dragging) return;
+    const point = pointerGrid(event);
+    if (dragButton === 2) {
+      const dx = point.x - lastGX, dy = point.y - lastGY, dist = Math.sqrt(dx * dx + dy * dy), steps = Math.max(1, Math.ceil(dist / 1.5));
+      for (let n = 1; n <= steps; n++) stamp(lastGX + dx * n / steps, lastGY + dy * n / steps, 'fuel', false);
+      lastGX = point.x; lastGY = point.y;
+    } else applyStroke(point.x, point.y, eraseBarrier || event.shiftKey);
+  });
+  function endDrag() { dragging = false; }
+  canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('contextmenu', event => event.preventDefault());
+  document.querySelectorAll('.mode').forEach(button => button.addEventListener('click', () => {
+    mode = button.dataset.mode;
+    document.querySelectorAll('.mode').forEach(item => item.classList.toggle('active', item === button));
+  }));
+  document.getElementById('gust').addEventListener('click', () => { gust += (random() < 0.5 ? -1 : 1) * (3.0 + random() * 2.0); });
+  document.getElementById('pause').addEventListener('click', event => {
+    running = !running; event.currentTarget.textContent = running ? 'Pause' : 'Resume';
+    updateReadout();
+  });
+  document.getElementById('reset').addEventListener('click', () => resetSimulation());
+  function fuelPercent() {
+    let sum = 0;
+    for (let i = 0; i < N; i++) sum += fuel[i];
+    return Math.round(clamp(sum / Math.max(1, initialFuel) * 100, 0, 100));
+  }
+  function updateReadout() {
+    stateValue.textContent = running ? 'LIVE' : 'PAUSED';
+    windValue.textContent = wind.toFixed(1);
+    fuelValue.textContent = fuelPercent() + '%';
+  }
+  function frame(now) {
+    if (!previousFrame) previousFrame = now;
+    const elapsed = Math.min(0.05, Math.max(0, (now - previousFrame) / 1000)); previousFrame = now;
+    if (running) {
+      accumulator += elapsed;
+      let count = 0;
+      while (accumulator >= FIXED_DT && count < 2) { step(FIXED_DT); accumulator -= FIXED_DT; count++; }
+      if (count === 2 && accumulator > FIXED_DT) accumulator = 0;
+    }
+    render();
+    readoutTimer += elapsed;
+    if (readoutTimer > 0.35) {
+      readoutTimer = 0;
+      updateReadout();
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

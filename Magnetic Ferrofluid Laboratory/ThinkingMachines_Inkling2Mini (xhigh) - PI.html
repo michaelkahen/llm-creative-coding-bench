@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Ferrofluid / Magnetic Field Laboratory</title>
+<style>
+  :root{color-scheme:dark;--ink:#dce8ef;--muted:#8194a2;--line:rgba(148,184,202,.17);--glass:rgba(7,14,21,.83);--cyan:#82d9ee;--gold:#efb878}
+  *{box-sizing:border-box}
+  html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#080e14;color:var(--ink);font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+  #stage{position:fixed;inset:0;overflow:hidden;background:radial-gradient(ellipse at 49% 52%,#17242d 0,#0d161d 48%,#080e14 100%)}
+  canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+  .panel{position:absolute;z-index:2;left:clamp(12px,2.3vw,32px);top:clamp(12px,2.3vw,28px);width:min(336px,calc(100vw - 24px));padding:18px 18px 15px;border:1px solid rgba(160,198,216,.2);border-radius:13px;background:var(--glass);box-shadow:0 18px 60px #0008,inset 0 1px #ffffff0c;backdrop-filter:blur(14px)}
+  .eyebrow{font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:#8da7b4;font-weight:700}
+  h1{font-size:18px;line-height:1.2;margin:6px 0 4px;font-weight:570;letter-spacing:.035em}
+  .sub{font-size:11px;color:var(--muted);letter-spacing:.02em}
+  .rule{height:1px;background:var(--line);margin:14px 0 12px}
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:13px}
+  .stat{border:1px solid #ffffff0d;background:#ffffff06;border-radius:8px;padding:8px 9px}
+  .stat small{display:block;font-size:9px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted)}
+  .stat strong{display:block;font-size:14px;font-weight:550;margin-top:3px;color:#d9e8ee}
+  .section-title{font-size:9px;text-transform:uppercase;letter-spacing:.16em;color:#8da7b4;margin:14px 0 8px}
+  .controls{display:grid;grid-template-columns:1fr 42px;gap:6px 11px;align-items:center}
+  .controls label{font-size:11px;color:#b5c4cc}
+  .controls output{font-size:10px;text-align:right;color:var(--cyan);font-variant-numeric:tabular-nums}
+  input[type=range]{grid-column:1 / 3;width:100%;height:3px;margin:0 0 5px;accent-color:#83cfe0;cursor:pointer}
+  .buttons{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:12px}
+  button{min-height:32px;padding:7px 9px;border:1px solid #b8d1dd2a;border-radius:6px;background:#ffffff08;color:#d6e3e9;font:600 9px/1.2 ui-sans-serif,system-ui,sans-serif;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+  button:hover{background:#8ad5e21a;border-color:#90d4e566;color:#fff}
+  button.active{background:#78ccdf20;border-color:#83d5e0a0;color:#a8edf3}
+  button.warn:hover{border-color:#e8a99c88;color:#ffc3b4}
+  .pole-state{display:flex;align-items:center;gap:8px;font-size:10px;color:#9dafb9;margin-top:11px;min-height:14px}
+  .dot{width:7px;height:7px;border-radius:50%;background:#80d9e7;box-shadow:0 0 9px #80d9e7aa}
+  .dot.neg{background:#f2a568;box-shadow:0 0 9px #f2a568aa}
+  .legend{position:absolute;right:clamp(12px,2.3vw,32px);top:clamp(12px,2.3vw,28px);z-index:2;display:flex;align-items:center;gap:13px;padding:10px 13px;border:1px solid var(--line);border-radius:8px;background:#091219b8;backdrop-filter:blur(10px);font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#9badb6}
+  .legend span{display:flex;align-items:center;gap:6px}.legend b{font-size:13px;color:#a9e5ec}.legend .minus{color:#efb878}
+  .hint{position:absolute;z-index:2;left:50%;bottom:clamp(14px,2.5vh,25px);transform:translateX(-50%);padding:9px 13px;border:1px solid var(--line);border-radius:7px;background:#091219ba;color:#9badb6;font-size:10px;letter-spacing:.035em;white-space:nowrap;backdrop-filter:blur(9px);pointer-events:none}
+  .hint b{color:#d8e6eb;font-weight:600}
+  .corner{position:absolute;z-index:2;right:clamp(14px,2.4vw,34px);bottom:clamp(15px,2.5vh,28px);color:#6d808a;font-size:9px;letter-spacing:.15em;text-transform:uppercase}
+  @media(max-width:620px){.panel{width:min(300px,calc(100vw - 24px));padding:14px}.legend{top:auto;bottom:54px;right:12px;padding:8px}.hint{left:12px;right:12px;bottom:12px;transform:none;text-align:center;font-size:9px}.corner{display:none}.sub{font-size:10px}.buttons button{font-size:8px}}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="view" aria-label="Interactive magnetic ferrofluid simulation"></canvas>
+  <section class="panel" aria-label="Simulation controls">
+    <div class="eyebrow">Field study · 07 / 24</div>
+    <h1>Ferrofluid Laboratory</h1>
+    <div class="sub">A responsive surface under magnetic force</div>
+    <div class="rule"></div>
+    <div class="stats">
+      <div class="stat"><small>Fluid samples</small><strong id="particleStat">4,600</strong></div>
+      <div class="stat"><small>Active poles</small><strong id="magnetStat">03 / 08</strong></div>
+    </div>
+    <div class="section-title">Field &amp; material</div>
+    <div class="controls">
+      <label for="strength">Field intensity</label><output id="strengthOut">1.35×</output>
+      <input id="strength" type="range" min="0.45" max="2.8" value="1.35" step="0.05">
+      <label for="viscosity">Viscosity</label><output id="viscosityOut">1.3</output>
+      <input id="viscosity" type="range" min="0.35" max="3.8" value="1.3" step="0.05">
+      <label for="gravity">Gravity</label><output id="gravityOut">24</output>
+      <input id="gravity" type="range" min="0" max="110" value="24" step="1">
+    </div>
+    <div class="buttons">
+      <button id="addButton">＋ Add pole</button>
+      <button id="removeButton" class="warn">− Remove selected</button>
+      <button id="flipButton">↻ Flip polarity</button>
+      <button id="linesButton" class="active">Field lines: on</button>
+    </div>
+    <div class="pole-state"><i class="dot" id="poleDot"></i><span id="selectionLabel">Pole 01 selected · attracts fluid</span></div>
+  </section>
+  <div class="legend"><span><b>＋</b> attractive</span><span><b class="minus">−</b> repulsive</span></div>
+  <div class="hint"><b>Drag</b> a pole to reshape · <b>Flip polarity</b> or add a pole to experiment</div>
+  <div class="corner">Closed-cell alloy · live simulation</div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('view');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const particleCount = 4600;
+  const x = new Float32Array(particleCount), y = new Float32Array(particleCount);
+  const vx = new Float32Array(particleCount), vy = new Float32Array(particleCount);
+  const ax = new Float32Array(particleCount), ay = new Float32Array(particleCount);
+  const next = new Int32Array(particleCount);
+  const cellSize = 20;
+  let heads = new Int32Array(1), cols = 1, rows = 1;
+  let width = 1, height = 1, dpr = 1, centerX = .5, centerY = .55, radiusX = 1, radiusY = 1;
+  let fieldW = 1, fieldH = 1, density, blurTemp, fieldImage, fieldCanvas, fieldCtx;
+  let globalStrength = 1.35, viscosity = 1.3, gravity = 24, showLines = true;
+  let selected = 0, dragging = -1, adding = false, pointerId = -1;
+  let simTime = 0, lastFrame = performance.now(), accumulator = 0, statTime = 0, frames = 0;
+  const step = 1 / 60;
+  const magnets = [];
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const smoothstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const random = () => Math.random();
+
+  // Signed poles share this softened inverse-square vector field for force and streamlines.
+  // Softening prevents singular forces even when a particle overlaps a magnet.
+  function magneticField(px, py) {
+    let bx = 0, by = 0;
+    for (let m = 0; m < magnets.length; m++) {
+      const pole = magnets[m];
+      const dx = pole.x - px, dy = pole.y - py;
+      const r2 = dx * dx + dy * dy + 900;
+      const scale = pole.polarity * pole.strength * globalStrength / (r2 * Math.sqrt(r2));
+      bx += dx * scale;
+      by += dy * scale;
+    }
+    return [bx, by];
+  }
+  // The hot loop uses scalar field accumulation (no temporary arrays per particle).
+  function addMagneticAcceleration(px, py, i) {
+    let bx = 0, by = 0;
+    for (let m = 0; m < magnets.length; m++) {
+      const pole = magnets[m];
+      const dx = pole.x - px, dy = pole.y - py;
+      const r2 = dx * dx + dy * dy + 900;
+      const scale = pole.polarity * pole.strength * globalStrength * 18000 / (r2 * Math.sqrt(r2));
+      bx += dx * scale;
+      by += dy * scale;
+    }
+    ax[i] += bx;
+    ay[i] += by;
+  }
+  function setupField() {
+    fieldW = Math.max(100, Math.ceil(width / 4));
+    fieldH = Math.max(70, Math.ceil(height / 4));
+    density = new Float32Array(fieldW * fieldH);
+    blurTemp = new Float32Array(fieldW * fieldH);
+    fieldCanvas = document.createElement('canvas');
+    fieldCanvas.width = fieldW; fieldCanvas.height = fieldH;
+    fieldCtx = fieldCanvas.getContext('2d', { alpha: true });
+    fieldImage = fieldCtx.createImageData(fieldW, fieldH);
+  }
+  function resize() {
+    const oldW = width, oldH = height;
+    const oldCX = centerX, oldCY = centerY, oldRX = radiusX, oldRY = radiusY;
+    width = Math.max(1, window.innerWidth); height = Math.max(1, window.innerHeight);
+    dpr = Math.min(1.6, window.devicePixelRatio || 1);
+    canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    centerX = width * .5; centerY = height * .56;
+    radiusX = Math.max(100, Math.min(width * .34, height * .53));
+    radiusY = Math.max(78, Math.min(height * .39, width * .235));
+    if (oldW > 1 && oldH > 1) {
+      for (let i = 0; i < particleCount; i++) {
+        x[i] = centerX + (x[i] - oldCX) / oldRX * radiusX;
+        y[i] = centerY + (y[i] - oldCY) / oldRY * radiusY;
+        vx[i] *= radiusX / oldRX; vy[i] *= radiusY / oldRY;
+      }
+      for (let m = 0; m < magnets.length; m++) {
+        magnets[m].x = centerX + (magnets[m].x - oldCX) / oldRX * radiusX;
+        magnets[m].y = centerY + (magnets[m].y - oldCY) / oldRY * radiusY;
+      }
+    }
+    cols = Math.ceil(width / cellSize); rows = Math.ceil(height / cellSize);
+    heads = new Int32Array(cols * rows);
+    setupField();
+  }
+  function addMagnet(px, py, polarity = 1, strength = 1) {
+    if (magnets.length >= 8) return false;
+    magnets.push({ x: px, y: py, polarity, strength });
+    selected = magnets.length - 1;
+    updateUI();
+    return true;
+  }
+  // Seed an irregular, connected-looking pool rather than isolated particles.
+  function seedParticles() {
+    for (let i = 0; i < particleCount; i++) {
+      const a = random() * Math.PI * 2, r = Math.sqrt(random()) * .76;
+      x[i] = centerX + Math.cos(a) * r * radiusX;
+      y[i] = centerY + Math.sin(a) * r * radiusY;
+      vx[i] = (random() - .5) * 5; vy[i] = (random() - .5) * 5;
+    }
+  }
+  // Uniform spatial hash: every sample is linked into exactly one 20px bucket each step.
+  // Only the surrounding 3x3 buckets are queried; no particle-wide all-pairs scan occurs.
+  function updateSimulation(dt) {
+    simTime += dt;
+    heads.fill(-1);
+    for (let i = 0; i < particleCount; i++) {
+      let cx = clamp((x[i] / cellSize) | 0, 0, cols - 1);
+      let cy = clamp((y[i] / cellSize) | 0, 0, rows - 1);
+      const bucket = cy * cols + cx;
+      next[i] = heads[bucket]; heads[bucket] = i;
+    }
+    const rest = 8.8, interact = 19.5, interact2 = interact * interact;
+    for (let i = 0; i < particleCount; i++) {
+      const px = x[i], py = y[i];
+      let fx = 0, fy = gravity;
+      const cx = clamp((px / cellSize) | 0, 0, cols - 1);
+      const cy = clamp((py / cellSize) | 0, 0, rows - 1);
+      for (let gy = Math.max(0, cy - 1); gy <= Math.min(rows - 1, cy + 1); gy++) {
+        for (let gx = Math.max(0, cx - 1); gx <= Math.min(cols - 1, cx + 1); gx++) {
+          let j = heads[gy * cols + gx];
+          while (j !== -1) {
+            if (j !== i) {
+              let dx = x[j] - px, dy = y[j] - py;
+              const d2 = dx * dx + dy * dy;
+              if (d2 > .01 && d2 < interact2) {
+                const d = Math.sqrt(d2);
+                // Short-range pressure prevents clumping; a weaker cohesion band keeps
+                // particles connected. Pairwise local forces replace a decorative cloud.
+                let force = d < rest ? -(rest - d) * 13.5 : (d - rest) * .62;
+                const inv = force / d;
+                fx += dx * inv; fy += dy * inv;
+              }
+            }
+            j = next[j];
+          }
+        }
+      }
+      ax[i] = fx; ay[i] = fy;
+      addMagneticAcceleration(px, py, i);
+    }
+    const damping = Math.exp(-viscosity * dt);
+    for (let i = 0; i < particleCount; i++) {
+      let nvx = (vx[i] + ax[i] * dt) * damping;
+      let nvy = (vy[i] + ay[i] * dt) * damping;
+      const speed2 = nvx * nvx + nvy * nvy;
+      const maxSpeed = 118;
+      if (speed2 > maxSpeed * maxSpeed) {
+        const scale = maxSpeed / Math.sqrt(speed2); nvx *= scale; nvy *= scale;
+      }
+      let nx = x[i] + nvx * dt, ny = y[i] + nvy * dt;
+      // Elliptical container collision: project back inside and reflect outward velocity.
+      let ux = (nx - centerX) / (radiusX - 12), uy = (ny - centerY) / (radiusY - 12);
+      const q = Math.sqrt(ux * ux + uy * uy);
+      if (q > .985) {
+        nx = centerX + ux / q * (radiusX - 13);
+        ny = centerY + uy / q * (radiusY - 13);
+        let nnx = ux / (radiusX - 12), nny = uy / (radiusY - 12);
+        const nl = Math.hypot(nnx, nny) || 1; nnx /= nl; nny /= nl;
+        const outward = nvx * nnx + nvy * nny;
+        if (outward > 0) { nvx -= 1.55 * outward * nnx; nvy -= 1.55 * outward * nny; }
+        nvx *= .985; nvy *= .985;
+      }
+      if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nvx) || !Number.isFinite(nvy)) {
+        const a = random() * Math.PI * 2; nx = centerX + Math.cos(a) * radiusX * .2; ny = centerY + Math.sin(a) * radiusY * .2; nvx = nvy = 0;
+      }
+      x[i] = nx; y[i] = ny; vx[i] = nvx; vy[i] = nvy;
+    }
+  }
+  function drawBackground() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    const bg = ctx.createRadialGradient(centerX, centerY, Math.min(radiusX, radiusY) * .3, centerX, centerY, Math.max(width, height) * .76);
+    bg.addColorStop(0, '#19262e'); bg.addColorStop(.52, '#0e171e'); bg.addColorStop(1, '#070c11');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, width, height);
+    ctx.save();
+    ctx.translate(centerX, centerY); ctx.scale(radiusX, radiusY);
+    ctx.beginPath(); ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    ctx.shadowColor = '#52a9bd30'; ctx.shadowBlur = 34;
+    ctx.fillStyle = '#101a21'; ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 2 / Math.min(radiusX, radiusY); ctx.strokeStyle = '#7795a333'; ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, 0, .976, 0, Math.PI * 2);
+    ctx.lineWidth = 1.2 / Math.min(radiusX, radiusY); ctx.strokeStyle = '#b4d1dd21'; ctx.stroke();
+    ctx.restore();
+    // Fine concentric measurement arcs establish a quiet laboratory instrument backdrop.
+    ctx.save(); ctx.strokeStyle = '#a8c3cf0b'; ctx.lineWidth = 1;
+    for (let i = 1; i <= 4; i++) {
+      ctx.beginPath(); ctx.ellipse(centerX, centerY, radiusX * i / 5, radiusY * i / 5, 0, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.beginPath(); ctx.moveTo(centerX - radiusX * .88, centerY); ctx.lineTo(centerX + radiusX * .88, centerY);
+    ctx.moveTo(centerX, centerY - radiusY * .88); ctx.lineTo(centerX, centerY + radiusY * .88); ctx.stroke();
+    ctx.restore();
+  }
+  // Reconstruct a continuous density surface from particle samples, smooth it at low
+  // resolution, and shade its gradient as a metallic height field instead of dots.
+  function renderSurface() {
+    density.fill(0);
+    const sx = fieldW / width, sy = fieldH / height;
+    for (let i = 0; i < particleCount; i++) {
+      const gx = x[i] * sx, gy = y[i] * sy;
+      const ix = gx | 0, iy = gy | 0, fx = gx - ix, fy = gy - iy;
+      if (ix < 0 || iy < 0 || ix >= fieldW - 1 || iy >= fieldH - 1) continue;
+      const k = iy * fieldW + ix, mass = 2.25;
+      density[k] += mass * (1 - fx) * (1 - fy);
+      density[k + 1] += mass * fx * (1 - fy);
+      density[k + fieldW] += mass * (1 - fx) * fy;
+      density[k + fieldW + 1] += mass * fx * fy;
+    }
+    // Separable 1-2-1 blur damps particle-scale speckle while retaining ridges.
+    for (let yy = 0; yy < fieldH; yy++) {
+      const row = yy * fieldW;
+      for (let xx = 0; xx < fieldW; xx++) {
+        const l = row + Math.max(0, xx - 1), r = row + Math.min(fieldW - 1, xx + 1), k = row + xx;
+        blurTemp[k] = (density[l] + 2 * density[k] + density[r]) * .25;
+      }
+    }
+    for (let yy = 0; yy < fieldH; yy++) {
+      const up = Math.max(0, yy - 1) * fieldW, row = yy * fieldW, down = Math.min(fieldH - 1, yy + 1) * fieldW;
+      for (let xx = 0; xx < fieldW; xx++) {
+        const k = row + xx;
+        density[k] = (blurTemp[up + xx] + 2 * blurTemp[k] + blurTemp[down + xx]) * .25;
+      }
+    }
+    const data = fieldImage.data, lightX = -.42, lightY = -.56, lightZ = .71;
+    const halfX = -.245, halfY = -.327, halfZ = .913;
+    for (let yy = 1; yy < fieldH - 1; yy++) {
+      const row = yy * fieldW;
+      for (let xx = 1; xx < fieldW - 1; xx++) {
+        const k = row + xx, rho = density[k];
+        const px = (xx + .5) / sx, py = (yy + .5) / sy;
+        let bx = 0, by = 0;
+        for (let m = 0; m < magnets.length; m++) {
+          const pole = magnets[m], dx = pole.x - px, dy = pole.y - py;
+          const r2 = dx * dx + dy * dy + 900;
+          const s = pole.polarity * pole.strength * globalStrength / (r2 * Math.sqrt(r2));
+          bx += dx * s; by += dy * s;
+        }
+        const bmag = Math.hypot(bx, by), bunit = bmag > 1e-10 ? Math.min(1, bmag * 5200) : 0;
+        const bnx = bmag > 1e-10 ? bx / bmag : 0, bny = bmag > 1e-10 ? by / bmag : 0;
+        // A shallow field-oriented modulation makes subtle ridges perpendicular to B,
+        // so their long axes align with the computed magnetic field lines.
+        const ridgeAmp = .052 * bunit;
+        const phase = (px * -bny + py * bnx) * .235 + simTime * .75;
+        const ridge = Math.sin(phase) * ridgeAmp;
+        const effective = rho + ridge;
+        const coverage = smoothstep(.065, .255, effective);
+        const o = k * 4;
+        if (coverage < .008) { data[o] = data[o + 1] = data[o + 2] = data[o + 3] = 0; continue; }
+        const gx = (density[k + 1] - density[k - 1]) * .5 - Math.cos(phase) * ridgeAmp * .235 * bny;
+        const gy = (density[k + fieldW] - density[k - fieldW]) * .5 + Math.cos(phase) * ridgeAmp * .235 * bnx;
+        let nx = -gx * 3.4 - bnx * .14 * bunit;
+        let ny = -gy * 3.4 - bny * .14 * bunit;
+        let nz = 1;
+        const nl = Math.sqrt(nx * nx + ny * ny + nz * nz); nx /= nl; ny /= nl; nz /= nl;
+        const diffuse = Math.max(0, nx * lightX + ny * lightY + nz * lightZ);
+        const spec = Math.pow(Math.max(0, nx * halfX + ny * halfY + nz * halfZ), 22);
+        const rim = Math.exp(-Math.abs(effective - .105) * 22) * (.25 + .75 * Math.max(0, nx * lightX + ny * lightY));
+        const ridgeLight = Math.max(0, Math.sin(phase)) * bunit;
+        const shade = clamp(.12 + diffuse * .42 + spec * .82 + rim * .32 + ridgeLight * .12 + bunit * .05, 0, 1.15);
+        data[o] = clamp(8 + shade * 76 + bunit * 9, 0, 255);
+        data[o + 1] = clamp(16 + shade * 112 + bunit * 20, 0, 255);
+        data[o + 2] = clamp(25 + shade * 143 + bunit * 29, 0, 255);
+        data[o + 3] = clamp(coverage * 255, 0, 255);
+      }
+    }
+    fieldCtx.putImageData(fieldImage, 0, 0);
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(fieldCanvas, 0, 0, width, height);
+    // A faint secondary blur supplies a restrained metallic bloom, not particle glow.
+    ctx.globalCompositeOperation = 'screen'; ctx.globalAlpha = .16; ctx.filter = 'blur(9px)';
+    ctx.drawImage(fieldCanvas, 0, 0, width, height);
+    ctx.filter = 'none'; ctx.restore();
+  }
+  function drawFieldLines() {
+    if (!showLines) return;
+    ctx.save(); ctx.lineWidth = .8; ctx.globalAlpha = .31;
+    for (let m = 0; m < magnets.length; m++) {
+      const pole = magnets[m];
+      ctx.strokeStyle = pole.polarity > 0 ? '#8bd6e8' : '#e8aa76';
+      const seedCount = 12;
+      for (let s = 0; s < seedCount; s++) {
+        const a = (s / seedCount) * Math.PI * 2;
+        let px = pole.x + Math.cos(a) * 17, py = pole.y + Math.sin(a) * 17;
+        ctx.beginPath(); ctx.moveTo(px, py);
+        for (let n = 0; n < 92; n++) {
+          let bx = 0, by = 0;
+          // Same softened signed-pole field as the particle force and surface shading.
+          for (let q = 0; q < magnets.length; q++) {
+            const other = magnets[q], dx = other.x - px, dy = other.y - py;
+            const r2 = dx * dx + dy * dy + 900;
+            const f = other.polarity * other.strength * globalStrength / (r2 * Math.sqrt(r2));
+            bx += dx * f; by += dy * f;
+          }
+          const mag = Math.hypot(bx, by);
+          if (mag < 1e-8) break;
+          px += bx / mag * 3.1; py += by / mag * 3.1;
+          const ux = (px - centerX) / radiusX, uy = (py - centerY) / radiusY;
+          if (ux * ux + uy * uy > 1.06 || px < 0 || py < 0 || px > width || py > height) break;
+          ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+  function drawMagnets() {
+    for (let i = 0; i < magnets.length; i++) {
+      const m = magnets[i], positive = m.polarity > 0, color = positive ? '#89d9e7' : '#efa86c';
+      ctx.save();
+      ctx.shadowColor = color; ctx.shadowBlur = i === selected ? 17 : 10;
+      ctx.beginPath(); ctx.arc(m.x, m.y, i === selected ? 14 : 12, 0, Math.PI * 2);
+      ctx.fillStyle = '#0b141b'; ctx.fill();
+      ctx.lineWidth = i === selected ? 1.7 : 1.2; ctx.strokeStyle = color; ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.beginPath(); ctx.arc(m.x, m.y, i === selected ? 20 : 17, 0, Math.PI * 2);
+      ctx.setLineDash(i === selected ? [2, 3] : [1, 4]); ctx.lineWidth = 1;
+      ctx.strokeStyle = i === selected ? color + '88' : '#b6c8d033'; ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = color; ctx.font = '600 14px ui-sans-serif,system-ui,sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(positive ? '+' : '−', m.x, m.y - .5);
+      ctx.fillStyle = '#c1d0d6'; ctx.font = '8px ui-monospace,monospace';
+      ctx.fillText(String(i + 1).padStart(2, '0'), m.x, m.y + 26);
+      ctx.restore();
+    }
+  }
+  function draw(now) {
+    drawBackground();
+    renderSurface();
+    drawFieldLines();
+    drawMagnets();
+  }
+  function updateUI() {
+    document.getElementById('magnetStat').textContent = String(magnets.length).padStart(2, '0') + ' / 08';
+    const label = document.getElementById('selectionLabel'), dot = document.getElementById('poleDot');
+    document.getElementById('removeButton').disabled = magnets.length === 0;
+    document.getElementById('flipButton').disabled = magnets.length === 0;
+    document.getElementById('addButton').disabled = magnets.length >= 8;
+    if (!magnets.length || selected < 0) { label.textContent = 'No active pole · add one to begin'; dot.className = 'dot'; return; }
+    const pole = magnets[selected], polarity = pole.polarity > 0;
+    label.textContent = `Pole ${String(selected + 1).padStart(2, '0')} selected · ${polarity ? 'attracts' : 'repels'} fluid`;
+    dot.className = polarity ? 'dot' : 'dot neg';
+  }
+  function pointerPosition(event) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: (event.clientX - rect.left) * width / rect.width, y: (event.clientY - rect.top) * height / rect.height };
+  }
+  canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    const p = pointerPosition(event); pointerId = event.pointerId;
+    if (adding) {
+      if (magnets.length < 8) addMagnet(p.x, p.y, magnets.length % 3 === 2 ? -1 : 1, 1);
+      adding = false; document.getElementById('addButton').classList.remove('active');
+      document.getElementById('addButton').textContent = '＋ Add pole';
+      event.preventDefault(); return;
+    }
+    let nearest = -1, best = 26 * 26;
+    for (let i = 0; i < magnets.length; i++) {
+      const dx = magnets[i].x - p.x, dy = magnets[i].y - p.y, d2 = dx * dx + dy * dy;
+      if (d2 < best) { best = d2; nearest = i; }
+    }
+    if (nearest >= 0) {
+      selected = nearest; dragging = nearest;
+      magnets[nearest].x = p.x; magnets[nearest].y = p.y;
+      canvas.setPointerCapture(event.pointerId); updateUI(); event.preventDefault();
+    }
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (dragging < 0 || event.pointerId !== pointerId || !magnets[dragging]) return;
+    const p = pointerPosition(event); magnets[dragging].x = p.x; magnets[dragging].y = p.y;
+  });
+  function stopDrag(event) {
+    if (event.pointerId === pointerId) { dragging = -1; pointerId = -1; }
+  }
+  canvas.addEventListener('pointerup', stopDrag); canvas.addEventListener('pointercancel', stopDrag);
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  const addButton = document.getElementById('addButton');
+  addButton.addEventListener('click', () => {
+    if (magnets.length >= 8) return;
+    adding = !adding; addButton.classList.toggle('active', adding);
+    addButton.textContent = adding ? 'Click to place…' : '＋ Add pole';
+  });
+  document.getElementById('removeButton').addEventListener('click', () => {
+    if (!magnets.length) return;
+    magnets.splice(selected, 1); selected = magnets.length ? Math.min(selected, magnets.length - 1) : -1; updateUI();
+  });
+  document.getElementById('flipButton').addEventListener('click', () => {
+    if (!magnets.length || selected < 0) return;
+    magnets[selected].polarity *= -1; updateUI();
+  });
+  document.getElementById('linesButton').addEventListener('click', event => {
+    showLines = !showLines; event.currentTarget.classList.toggle('active', showLines);
+    event.currentTarget.textContent = `Field lines: ${showLines ? 'on' : 'off'}`;
+  });
+  function connectRange(id, output, setter, format) {
+    const input = document.getElementById(id), out = document.getElementById(output);
+    const change = () => { const v = Number(input.value); setter(v); out.textContent = format(v); };
+    input.addEventListener('input', change); change();
+  }
+  connectRange('strength', 'strengthOut', v => globalStrength = v, v => v.toFixed(2) + '×');
+  connectRange('viscosity', 'viscosityOut', v => viscosity = v, v => v.toFixed(1));
+  connectRange('gravity', 'gravityOut', v => gravity = v, v => String(Math.round(v)));
+
+  resize();
+  addMagnet(centerX - radiusX * .25, centerY - radiusY * .1, 1, 1.15);
+  addMagnet(centerX + radiusX * .24, centerY - radiusY * .06, -1, 1.1);
+  addMagnet(centerX, centerY + radiusY * .25, 1, .85);
+  selected = 0; seedParticles(); updateUI();
+  function frame(now) {
+    const elapsed = Math.min(.035, Math.max(0, (now - lastFrame) / 1000)); lastFrame = now;
+    accumulator = Math.min(accumulator + elapsed, step * 2.5);
+    let substeps = 0;
+    while (accumulator >= step && substeps < 2) {
+      updateSimulation(step); accumulator -= step; substeps++;
+    }
+    draw(now / 1000);
+    frames++; statTime += elapsed;
+    if (statTime >= .75) {
+      document.getElementById('particleStat').textContent = particleCount.toLocaleString();
+      statTime = 0; frames = 0;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  window.addEventListener('resize', resize, { passive: true });
+})();
+</script>
+</body>
+</html>

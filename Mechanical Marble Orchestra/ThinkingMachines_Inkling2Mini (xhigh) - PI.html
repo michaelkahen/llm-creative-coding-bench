@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>Resonant Foundry — Marble Orchestra</title>
+<style>
+  :root { color-scheme: dark; --ink:#e6efff; --muted:#9aabc6; --cyan:#77e4df; --gold:#f8c66b; --panel:rgba(12,19,34,.78); }
+  * { box-sizing:border-box; }
+  html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#070b13; color:var(--ink); font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  .stage { position:relative; width:100%; height:100%; min-height:320px; overflow:hidden; background:radial-gradient(ellipse at 48% 42%,#15253a 0%,#0a111e 58%,#070b13 100%); }
+  canvas { display:block; width:100%; height:100%; touch-action:manipulation; }
+  .hud { position:absolute; top:18px; left:20px; display:flex; gap:14px; align-items:flex-start; pointer-events:none; }
+  .brand,.readout,.controls,.hint { background:var(--panel); border:1px solid rgba(176,203,232,.14); box-shadow:0 12px 34px rgba(0,0,0,.22); backdrop-filter:blur(12px); }
+  .brand { padding:11px 15px 10px; border-radius:12px; }
+  .eyebrow { font:700 9px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--cyan); letter-spacing:.2em; text-transform:uppercase; }
+  h1 { margin:5px 0 0; font:650 17px/1.1 ui-sans-serif,system-ui,sans-serif; letter-spacing:.01em; }
+  .readout { display:flex; gap:17px; padding:11px 14px; border-radius:12px; color:var(--muted); font:10px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.03em; }
+  .metric { display:flex; flex-direction:column; gap:5px; white-space:nowrap; }
+  .metric b { color:var(--ink); font-size:13px; font-weight:650; }
+  .controls { position:absolute; top:18px; right:20px; padding:9px; display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:7px; max-width:calc(100% - 40px); border-radius:12px; }
+  button { color:#e6efff; background:rgba(91,122,157,.18); border:1px solid rgba(176,203,232,.18); border-radius:8px; padding:8px 11px; font:600 11px ui-sans-serif,system-ui,sans-serif; cursor:pointer; transition:background .15s,border-color .15s,transform .15s; }
+  button:hover { background:rgba(119,228,223,.16); border-color:rgba(119,228,223,.5); }
+  button:active { transform:translateY(1px); }
+  .gravity { display:flex; align-items:center; gap:7px; padding:0 5px 0 8px; color:var(--muted); font:10px ui-monospace,SFMono-Regular,Menlo,monospace; }
+  input[type=range] { width:78px; accent-color:var(--cyan); }
+  .hint { position:absolute; bottom:18px; left:20px; padding:9px 12px; border-radius:9px; color:#a8b8ce; font:10px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; pointer-events:none; }
+  .hint strong { color:#e6efff; font-weight:600; }
+  .corner { position:absolute; right:22px; bottom:20px; color:rgba(178,199,221,.45); font:9px ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.13em; pointer-events:none; }
+  @media (max-width:760px) {
+    .hud { left:10px; top:10px; flex-direction:column; gap:7px; }
+    .brand { padding:8px 11px; } h1 { font-size:14px; }
+    .readout { gap:12px; padding:8px 10px; }
+    .controls { right:10px; top:10px; max-width:51%; gap:5px; padding:6px; }
+    button { padding:7px 8px; font-size:10px; }
+    .gravity { width:100%; justify-content:flex-end; }
+    .hint { left:10px; bottom:10px; max-width:72%; font-size:9px; }
+    .corner { display:none; }
+  }
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <canvas id="world" aria-label="Interactive mechanical marble machine. Click to drop marbles."></canvas>
+  <div class="hud">
+    <div class="brand"><div class="eyebrow">A kinetic sound study</div><h1>Resonant Foundry</h1></div>
+    <div class="readout">
+      <div class="metric">MARBLES <b id="count">0 / 60</b></div>
+      <div class="metric">VOICES <b id="voices">0 / 12</b></div>
+      <div class="metric">SCALE <b>C pentatonic</b></div>
+      <div class="metric">PULSE <b id="pulse">—</b></div>
+    </div>
+  </div>
+  <div class="controls">
+    <button id="run">Pause</button><button id="reset">Reset</button><button id="sound">Sound: On</button>
+    <label class="gravity">GRAVITY <input id="gravity" type="range" min="45" max="145" value="100" aria-label="Gravity strength"></label>
+  </div>
+  <div class="hint"><strong>Click</strong> to drop a marble · <strong>Shift-click</strong> to strike the nearest bumper · Drag the gravity slider · <strong>Space</strong> pause · <strong>R</strong> reset</div>
+  <div class="corner">RIGID-BODY PHYSICS · LIVE SYNTHESIS · NO SAMPLES</div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('world');
+  const ctx = canvas.getContext('2d', { alpha:true });
+  const stage = document.getElementById('stage');
+  const $ = id => document.getElementById(id);
+  const MAX_MARBLES = 60, MAX_VOICES = 12, STEP = 1/120, MAX_SUBSTEPS = 6;
+  const COLORS = ['#79e4df','#f4bd68','#a9a0ff','#ff8f83','#89d79b','#82b9ff','#e8a9dc','#d2e886'];
+  const SCALE = [261.63,293.66,329.63,392.00,440.00,523.25,587.33,659.25];
+  let W = 0, H = 0, dpr = 1, lastFrame = 0, accumulator = 0, simTime = 0;
+  let running = true, soundEnabled = true, gravityScale = 1, impactsInWindow = 0, impactWindow = 0;
+  let audio = null, master = null, activeVoices = 0, voiceRecords = [];
+  let marbles = [], segments = [], circles = [], effects = [], nextMarbleId = 1;
+  let buckets = [], bucketCols = 0, bucketRows = 0, pairA = [], pairB = [];
+  let seesaw = { x:0, y:0, length:0, angle:-.08, omega:0, inertia:1 };
+  let resizeTimer = 0;
+
+  function resize() {
+    const rect = stage.getBoundingClientRect(), oldW = W, oldH = H;
+    W = Math.max(320, rect.width); H = Math.max(300, rect.height); dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.round(W*dpr); canvas.height = Math.round(H*dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    if (oldW && oldH && marbles.length) {
+      const sx=W/oldW, sy=H/oldH;
+      for (const m of marbles) {
+        m.x*=sx; m.y*=sy; m.px*=sx; m.py*=sy; m.vx*=sx; m.vy*=sy;
+        for (let i=0;i<m.trailX.length;i++) { m.trailX[i]*=sx; m.trailY[i]*=sy; }
+      }
+      for (const e of effects) { e.x*=sx; e.y*=sy; e.radius*=Math.min(sx,sy); }
+    }
+    buildMachine();
+    if (!marbles.length) seedPopulation();
+  }
+  function addSegment(x1,y1,x2,y2,id,color,label,restitution=.38, friction=.18, movable=false) {
+    segments.push({x1,y1,x2,y2,id,color,label,restitution,friction,movable});
+  }
+  function buildMachine() {
+    segments.length=0; circles.length=0;
+    const left=22, right=W-22, bottom=H-22, gap=Math.max(80,Math.min(132,W*.13)), center=W*.52;
+    addSegment(left,0,left,bottom,0,'#60788e','side rail',.34,.2);
+    addSegment(right,0,right,bottom,1,'#60788e','side rail',.34,.2);
+    addSegment(left,bottom,center-gap/2,bottom,2,'#60788e','exit rail',.36,.2);
+    addSegment(center+gap/2,bottom,right,bottom,3,'#60788e','exit rail',.36,.2);
+    // Four sloped machine tracks: collision-tested line segments, not drawn motion paths.
+    addSegment(W*.12,H*.29,W*.43,H*.39,4,COLORS[0],'copper ramp',.43,.17);
+    addSegment(W*.58,H*.25,W*.88,H*.36,5,COLORS[1],'brass ramp',.43,.17);
+    addSegment(W*.14,H*.58,W*.40,H*.52,6,COLORS[2],'violet ramp',.4,.18);
+    addSegment(W*.60,H*.56,W*.87,H*.66,7,COLORS[3],'coral ramp',.43,.17);
+    // The seesaw is a damped physical body; impacts transfer angular impulse to it.
+    seesaw.x=W*.50; seesaw.y=H*.78; seesaw.length=Math.min(W*.30,260); seesaw.inertia=seesaw.length*seesaw.length*.075+600;
+    addSegment(0,0,0,0,8,COLORS[4],'impact seesaw',.48,.12,true);
+    const makeCircle=(x,y,r,id,color,label,restitution)=>circles.push({x:W*x,y:H*y,r,id,color,label,restitution});
+    makeCircle(.51,.425,8,20,COLORS[5],'steel peg',.48);
+    makeCircle(.32,.47,9,21,COLORS[6],'steel peg',.48);
+    makeCircle(.72,.48,8,22,COLORS[7],'steel peg',.48);
+    makeCircle(.27,.73,19,23,COLORS[1],'resonant bumper',.91);
+    makeCircle(.77,.77,17,24,COLORS[0],'resonant bumper',.88);
+    bucketCols=Math.max(1,Math.ceil(W/72)); bucketRows=Math.max(1,Math.ceil(H/72));
+    buckets=Array.from({length:bucketCols*bucketRows},()=>[]);
+    updateSeesawSegment();
+  }
+  function updateSeesawSegment() {
+    const half=seesaw.length/2, c=Math.cos(seesaw.angle), s=Math.sin(seesaw.angle), seg=segments.find(q=>q.movable);
+    if (!seg) return;
+    seg.x1=seesaw.x-half*c; seg.y1=seesaw.y-half*s;
+    seg.x2=seesaw.x+half*c; seg.y2=seesaw.y+half*s;
+  }
+  function updateSeesaw(dt) {
+    // A weak centering spring and damping make the board swing after contact, then settle.
+    const accel=-8.5*seesaw.angle-2.4*seesaw.omega;
+    seesaw.omega=Math.max(-5,Math.min(5,seesaw.omega+accel*dt));
+    seesaw.angle=Math.max(-.50,Math.min(.50,seesaw.angle+seesaw.omega*dt));
+    if (Math.abs(seesaw.angle)>=.50) seesaw.omega*=-.24;
+    updateSeesawSegment();
+  }
+  function makeMarble(x,y,vx=0,vy=0,r=8+Math.random()*2) {
+    const m={id:nextMarbleId++,x,y,px:x,py:y,vx,vy,r,mass:r*r/100,invMass:100/(r*r),color:COLORS[Math.floor(Math.random()*COLORS.length)],
+      trailX:new Float32Array(16),trailY:new Float32Array(16),trailAt:0,contacts:new Map()};
+    m.trailX.fill(x); m.trailY.fill(y); marbles.push(m); return m;
+  }
+  function seedPopulation() {
+    marbles.length=0; nextMarbleId=1; effects.length=0; simTime=0; accumulator=0;
+    seesaw.angle=-.08; seesaw.omega=0; updateSeesawSegment();
+    const cols=10, rows=4, gap=W*.76/cols;
+    for (let i=0;i<40;i++) {
+      const row=Math.floor(i/cols), col=i%cols;
+      const x=W*.12+gap*(col+.5)+(Math.random()-.5)*5;
+      const y=24+row*25+(Math.random()-.5)*4;
+      makeMarble(x,y,(Math.random()-.5)*26,Math.random()*8,8+Math.random()*1.8);
+    }
+  }
+  function addEffect(x,y,color,speed) {
+    if (effects.length>=90) effects.shift();
+    effects.push({x,y,color,age:0,life:.52,radius:4+Math.min(speed,500)*.018});
+  }
+  function spawnAt(x,y,boost=false) {
+    if (marbles.length>=MAX_MARBLES) { showToast('MARBLE LIMIT · 60'); return false; }
+    makeMarble(x,y,boost?(Math.random()-.5)*100:(Math.random()-.5)*24,boost?-120:0,8+Math.random()*2);
+    return true;
+  }
+  let toastUntil=0, toastText='';
+  function showToast(text) { toastText=text; toastUntil=performance.now()+1400; }
+  function initAudio() {
+    if (!soundEnabled) return;
+    if (!audio) {
+      const AC=window.AudioContext||window.webkitAudioContext;
+      if (!AC) { soundEnabled=false; $('sound').textContent='Sound: Unavailable'; return; }
+      audio=new AC(); master=audio.createGain(); master.gain.value=.32; master.connect(audio.destination);
+    }
+    if (audio.state==='suspended') audio.resume().catch(()=>{});
+  }
+  function playNote(componentId, impactSpeed, color) {
+    if (!soundEnabled || !audio || activeVoices>=MAX_VOICES) return;
+    const velocity=Math.max(0,Math.min(1,(impactSpeed-30)/430));
+    const idx=(Math.abs(componentId)*3+Math.floor(impactSpeed/105))%SCALE.length;
+    const now=audio.currentTime, osc=audio.createOscillator(), gain=audio.createGain();
+    osc.type=impactSpeed>260?'triangle':'sine'; osc.frequency.setValueAtTime(SCALE[idx],now);
+    // Short attack and exponential decay form a click-free plucked, speed-sensitive note.
+    const peak=.025+.14*velocity;
+    gain.gain.setValueAtTime(.0001,now); gain.gain.linearRampToValueAtTime(peak,now+.012);
+    gain.gain.exponentialRampToValueAtTime(Math.max(.0001,peak*.28),now+.085);
+    gain.gain.exponentialRampToValueAtTime(.0001,now+.52);
+    osc.connect(gain); gain.connect(master); osc.start(now); osc.stop(now+.54);
+    const record={active:true,end:now+.62}; voiceRecords.push(record); activeVoices++;
+    osc.onended=()=>{ if(record.active){record.active=false;activeVoices=Math.max(0,activeVoices-1);} };
+    if (voiceRecords.length>48) voiceRecords=voiceRecords.filter(v=>v.active);
+    impactsInWindow++;
+  }
+  function impact(m,key,speed,x,y,color,componentId) {
+    if (speed<42) return;
+    const previous=m.contacts.get(key);
+    if (previous!==undefined && simTime-previous<.17) return;
+    m.contacts.set(key,simTime); addEffect(x,y,color,speed); playNote(componentId,speed,color);
+  }
+  function segmentVelocity(seg,x,y) {
+    if (!seg.movable) return [0,0];
+    const rx=x-seesaw.x, ry=y-seesaw.y;
+    return [-seesaw.omega*ry,seesaw.omega*rx];
+  }
+  function collideSegment(m,seg) {
+    const dx=seg.x2-seg.x1, dy=seg.y2-seg.y1, len2=dx*dx+dy*dy;
+    if (len2<1) return;
+    let t=((m.x-seg.x1)*dx+(m.y-seg.y1)*dy)/len2; t=Math.max(0,Math.min(1,t));
+    const qx=seg.x1+t*dx, qy=seg.y1+t*dy, ox=m.x-qx, oy=m.y-qy;
+    const dist=Math.hypot(ox,oy), depth=m.r-dist;
+    if (depth<=0) return;
+    let nx,ny;
+    if (dist>1e-5) { nx=ox/dist; ny=oy/dist; }
+    else { const len=Math.sqrt(len2); nx=-dy/len; ny=dx/len; }
+    const [svx,svy]=segmentVelocity(seg,qx,qy), rvx=m.vx-svx, rvy=m.vy-svy, vn=rvx*nx+rvy*ny;
+    if (vn<0) {
+      const j=-(1+seg.restitution)*vn*m.mass;
+      m.vx+=j*nx*m.invMass; m.vy+=j*ny*m.invMass;
+      // Coulomb-limited tangent impulse removes some sliding without adding energy.
+      const tx=rvx-vn*nx, ty=rvy-vn*ny, tl=Math.hypot(tx,ty);
+      if (tl>1e-6) { const jt=Math.min(tl*m.mass,j*seg.friction); m.vx-=jt*(tx/tl)*m.invMass; m.vy-=jt*(ty/tl)*m.invMass; }
+      if (seg.movable) {
+        const rx=qx-seesaw.x, ry=qy-seesaw.y;
+        const torque=-(rx*(j*ny)-ry*(j*nx)); seesaw.omega+=torque/seesaw.inertia;
+        seesaw.omega=Math.max(-5,Math.min(5,seesaw.omega));
+      }
+      impact(m,seg.id,-vn,qx,qy,seg.color,seg.id);
+    }
+    // Baumgarte-style positional correction removes overlap, with a small slop to avoid jitter.
+    const correction=Math.max(depth-.35,0)*.78;
+    m.x+=nx*correction; m.y+=ny*correction;
+  }
+  function collideCircle(m,c) {
+    const dx=m.x-c.x,dy=m.y-c.y,dist=Math.hypot(dx,dy),depth=m.r+c.r-dist;
+    if (depth<=0) return;
+    let nx,ny; if(dist>1e-5){nx=dx/dist;ny=dy/dist;}else{nx=1;ny=0;}
+    const vn=m.vx*nx+m.vy*ny;
+    if(vn<0){const j=-(1+c.restitution)*vn*m.mass;m.vx+=j*nx*m.invMass;m.vy+=j*ny*m.invMass;
+      impact(m,c.id,-vn,c.x+nx*c.r,c.y+ny*c.r,c.color,c.id);}
+    const correction=Math.max(depth-.35,0)*.80; m.x+=nx*correction; m.y+=ny*correction;
+  }
+  function collidePair(a,b) {
+    const dx=b.x-a.x,dy=b.y-a.y,dist=Math.hypot(dx,dy),depth=a.r+b.r-dist;
+    if(depth<=0)return;
+    let nx,ny;if(dist>1e-5){nx=dx/dist;ny=dy/dist;}else{nx=1;ny=0;}
+    const rvx=b.vx-a.vx,rvy=b.vy-a.vy,vn=rvx*nx+rvy*ny,inv=a.invMass+b.invMass;
+    if(vn<0){const j=-(1+.58)*vn/inv;
+      a.vx-=j*a.invMass*nx;a.vy-=j*a.invMass*ny;b.vx+=j*b.invMass*nx;b.vy+=j*b.invMass*ny;
+      const tx=rvx-vn*nx,ty=rvy-vn*ny,tl=Math.hypot(tx,ty);
+      if(tl>1e-6){const jt=Math.min(tl/inv,j*.12);a.vx+=jt*a.invMass*(tx/tl);a.vy+=jt*a.invMass*(ty/tl);b.vx-=jt*b.invMass*(tx/tl);b.vy-=jt*b.invMass*(ty/tl);}
+      impact(a,100000+b.id,-vn,(a.x+b.x)*.5,(a.y+b.y)*.5,'#b8e7ff',b.id%8+30);
+    }
+    const correction=Math.max(depth-.4,0)*.72/inv;
+    a.x-=nx*correction*a.invMass;a.y-=ny*correction*a.invMass;
+    b.x+=nx*correction*b.invMass;b.y+=ny*correction*b.invMass;
+  }
+  function buildBroadphase() {
+    for(const b of buckets)b.length=0;
+    for(let i=0;i<marbles.length;i++){
+      const m=marbles[i],cx=Math.max(0,Math.min(bucketCols-1,Math.floor(m.x/72))),cy=Math.max(0,Math.min(bucketRows-1,Math.floor(m.y/72)));
+      buckets[cy*bucketCols+cx].push(i);
+    }
+    pairA.length=0;pairB.length=0;
+    for(let cy=0;cy<bucketRows;cy++)for(let cx=0;cx<bucketCols;cx++){
+      const own=buckets[cy*bucketCols+cx];
+      for(let a=0;a<own.length;a++){
+        const i=own[a];
+        for(let oy=-1;oy<=1;oy++)for(let ox=-1;ox<=1;ox++){
+          const nx=cx+ox,ny=cy+oy;if(nx<0||ny<0||nx>=bucketCols||ny>=bucketRows)continue;
+          const other=buckets[ny*bucketCols+nx];
+          for(let q=0;q<other.length;q++){const j=other[q];if(j>i){pairA.push(i);pairB.push(j);}}
+        }
+      }
+    }
+  }
+  function capVelocity(m) {
+    const speed=Math.hypot(m.vx,m.vy),max=940;
+    if(speed>max){m.vx*=max/speed;m.vy*=max/speed;}
+  }
+  function recycle(m) {
+    m.x=W*(.18+Math.random()*.64);m.y=8+Math.random()*30;
+    m.vx=(Math.random()-.5)*34;m.vy=0;m.contacts.clear();m.trailX.fill(m.x);m.trailY.fill(m.y);
+  }
+  function physics(dt) {
+    simTime+=dt;updateSeesaw(dt);
+    const g=650*gravityScale;
+    for(const m of marbles){
+      m.vy+=g*dt; m.vx*=.9992;m.vy*=.9996;
+      m.x+=m.vx*dt;m.y+=m.vy*dt;
+      if(m.y>H+28||m.x<-35||m.x>W+35)recycle(m);
+    }
+    buildBroadphase();
+    // A few bounded solver passes settle simultaneous contacts; broad-phase pairs are reused.
+    for(let pass=0;pass<4;pass++){
+      for(const m of marbles){for(const seg of segments)collideSegment(m,seg);for(const c of circles)collideCircle(m,c);}
+      for(let p=0;p<pairA.length;p++)collidePair(marbles[pairA[p]],marbles[pairB[p]]);
+    }
+    for(const m of marbles){
+      capVelocity(m);m.trailAt=(m.trailAt+1)&15;m.trailX[m.trailAt]=m.x;m.trailY[m.trailAt]=m.y;
+      if(m.contacts.size>28)for(const [key,time] of m.contacts)if(simTime-time>2)m.contacts.delete(key);
+    }
+    for(let i=effects.length-1;i>=0;i--){effects[i].age+=dt;if(effects[i].age>=effects[i].life)effects.splice(i,1);}
+    impactWindow+=dt;if(impactWindow>=1){$('pulse').textContent=impactsInWindow+' / s';impactsInWindow=0;impactWindow=0;}
+  }
+  function roundRect(x,y,w,h,r) {
+    ctx.beginPath();ctx.roundRect(x,y,w,h,r);
+  }
+  function drawBackground() {
+    const bg=ctx.createRadialGradient(W*.5,H*.48,10,W*.5,H*.48,Math.max(W,H)*.75);
+    bg.addColorStop(0,'rgba(22,39,59,.72)');bg.addColorStop(.58,'rgba(10,17,29,.2)');bg.addColorStop(1,'rgba(5,9,16,.85)');
+    ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+    ctx.save();ctx.strokeStyle='rgba(134,171,201,.045)';ctx.lineWidth=1;
+    const spacing=48,ox=(simTime*8)%spacing;
+    for(let x=ox;x<W;x+=spacing){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+    for(let y=(simTime*4)%spacing;y<H;y+=spacing){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+    ctx.restore();
+  }
+  function drawTrack(seg) {
+    const dx=seg.x2-seg.x1,dy=seg.y2-seg.y1,len=Math.hypot(dx,dy),angle=Math.atan2(dy,dx);
+    ctx.save();ctx.translate(seg.x1,seg.y1);ctx.rotate(angle);
+    ctx.shadowColor=seg.color;ctx.shadowBlur=seg.movable?13:8;
+    const grd=ctx.createLinearGradient(0,-8,0,8);grd.addColorStop(0,'#71869c');grd.addColorStop(.28,'#26364a');grd.addColorStop(.7,'#132033');grd.addColorStop(1,'#070d17');
+    ctx.fillStyle=grd;ctx.beginPath();ctx.roundRect(0,-5,len,10,5);ctx.fill();
+    ctx.shadowBlur=0;ctx.strokeStyle=seg.color;ctx.globalAlpha=.72;ctx.lineWidth=1.4;ctx.beginPath();ctx.moveTo(5,-3);ctx.lineTo(len-5,-3);ctx.stroke();
+    ctx.globalAlpha=.3;ctx.strokeStyle='#e4f2ff';ctx.lineWidth=.7;ctx.beginPath();ctx.moveTo(5,3);ctx.lineTo(len-5,3);ctx.stroke();
+    ctx.restore();
+    if(seg.movable){ctx.save();ctx.translate(seesaw.x,seesaw.y);ctx.fillStyle='#d5e4f0';ctx.shadowColor=seg.color;ctx.shadowBlur=14;ctx.beginPath();ctx.moveTo(-12,10);ctx.lineTo(12,10);ctx.lineTo(0,-9);ctx.closePath();ctx.fill();ctx.restore();}
+  }
+  function drawCircles() {
+    for(const c of circles){
+      ctx.save();ctx.shadowColor=c.color;ctx.shadowBlur=c.restitution>.7?21:9;
+      const g=ctx.createRadialGradient(c.x-c.r*.35,c.y-c.r*.4,1,c.x,c.y,c.r*1.4);
+      g.addColorStop(0,'#f6fbff');g.addColorStop(.17,c.color);g.addColorStop(.52,'#52657a');g.addColorStop(1,'#101827');
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(c.x,c.y,c.r,0,Math.PI*2);ctx.fill();
+      ctx.shadowBlur=0;ctx.strokeStyle=c.color;ctx.globalAlpha=.8;ctx.lineWidth=1.2;ctx.beginPath();ctx.arc(c.x,c.y,c.r+2,0,Math.PI*2);ctx.stroke();
+      if(c.restitution>.7){ctx.globalAlpha=.5;ctx.strokeStyle='#fff4ce';ctx.lineWidth=1;ctx.beginPath();ctx.arc(c.x,c.y,c.r+5,0,Math.PI*2);ctx.stroke();}
+      ctx.restore();
+    }
+  }
+  function drawMarbles() {
+    for(const m of marbles){
+      ctx.save();ctx.lineCap='round';
+      for(let k=0;k<11;k++){
+        const i=(m.trailAt-k+16)&15,alpha=(1-k/12)*.20;
+        ctx.globalAlpha=alpha;ctx.strokeStyle=m.color;ctx.lineWidth=Math.max(.7,m.r*(1-k/13)*.65);
+        ctx.beginPath();ctx.moveTo(m.trailX[(i+1)&15],m.trailY[(i+1)&15]);ctx.lineTo(m.trailX[i],m.trailY[i]);ctx.stroke();
+      }
+      ctx.globalAlpha=1;ctx.shadowColor=m.color;ctx.shadowBlur=12;
+      const g=ctx.createRadialGradient(m.x-m.r*.38,m.y-m.r*.43,1,m.x,m.y,m.r*1.25);
+      g.addColorStop(0,'#ffffff');g.addColorStop(.22,m.color);g.addColorStop(.67,'#53647a');g.addColorStop(1,'#101725');
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(m.x,m.y,m.r,0,Math.PI*2);ctx.fill();
+      ctx.shadowBlur=0;ctx.strokeStyle='rgba(255,255,255,.58)';ctx.lineWidth=.8;ctx.beginPath();ctx.arc(m.x-m.r*.13,m.y-m.r*.1,m.r*.68,3.7,5.4);ctx.stroke();ctx.restore();
+    }
+  }
+  function drawEffects() {
+    for(const e of effects){const u=e.age/e.life,alpha=(1-u)*.72;
+      ctx.save();ctx.globalAlpha=alpha;ctx.strokeStyle=e.color;ctx.lineWidth=1.2+2*(1-u);ctx.shadowColor=e.color;ctx.shadowBlur=13;
+      ctx.beginPath();ctx.arc(e.x,e.y,e.radius+u*26,0,Math.PI*2);ctx.stroke();ctx.restore();}
+  }
+  function drawLabels() {
+    ctx.save();ctx.font='9px ui-monospace,monospace';ctx.textAlign='center';
+    for(const c of circles){ctx.globalAlpha=.6;ctx.fillStyle=c.color;ctx.fillText(c.restitution>.7?'RESONATOR':'PEG',c.x,c.y+c.r+15);}
+    ctx.globalAlpha=.44;ctx.fillStyle='#d8e8f4';ctx.fillText('IMPACT SEESAW',seesaw.x,seesaw.y+31);ctx.restore();
+  }
+  function draw() {
+    ctx.clearRect(0,0,W,H);drawBackground();
+    for(const seg of segments)drawTrack(seg);
+    drawCircles();drawEffects();drawMarbles();drawLabels();
+    if(performance.now()<toastUntil){ctx.save();ctx.fillStyle='rgba(7,12,21,.88)';ctx.strokeStyle='rgba(119,228,223,.4)';roundRect(W*.5-100,H*.5-22,200,44,10);ctx.fill();ctx.stroke();ctx.fillStyle='#dff8f4';ctx.font='600 11px ui-monospace,monospace';ctx.textAlign='center';ctx.fillText(toastText,W*.5,H*.5+4);ctx.restore();}
+  }
+  let hudFrames=0;
+  function updateHUD() {
+    if(++hudFrames%8!==0)return;
+    $('count').textContent=marbles.length+' / '+MAX_MARBLES;
+    $('voices').textContent=activeVoices+' / '+MAX_VOICES;
+  }
+  function frame(now) {
+    if(!lastFrame)lastFrame=now;
+    const elapsed=Math.min(.05,Math.max(0,(now-lastFrame)/1000));lastFrame=now;
+    if(running){accumulator+=elapsed;let steps=0;while(accumulator>=STEP&&steps<MAX_SUBSTEPS){physics(STEP);accumulator-=STEP;steps++;}if(steps>=MAX_SUBSTEPS)accumulator=Math.min(accumulator,STEP);}
+    if(audio){for(const v of voiceRecords)if(v.active&&audio.currentTime>v.end){v.active=false;activeVoices=Math.max(0,activeVoices-1);}}
+    draw();updateHUD();requestAnimationFrame(frame);
+  }
+  function pointerPos(e) {const r=canvas.getBoundingClientRect();return{x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};}
+  function strikeNearest(x,y) {
+    let nearest=null,best=Infinity;
+    for(const c of circles)if(c.restitution>.7){const d=Math.hypot(x-c.x,y-c.y);if(d<best){best=d;nearest=c;}}
+    if(nearest){for(const m of marbles){const dx=m.x-nearest.x,dy=m.y-nearest.y,d=Math.hypot(dx,dy);if(d<190){const f=(1-d/190)*330;m.vx+=(dx/(d||1))*f;m.vy+=(dy/(d||1))*f;}}
+      addEffect(nearest.x,nearest.y,nearest.color,230);playNote(nearest.id,230,nearest.color);}
+  }
+  canvas.addEventListener('pointerdown',e=>{
+    initAudio();const p=pointerPos(e);
+    if(e.shiftKey)strikeNearest(p.x,p.y);else if(!spawnAt(p.x,p.y))return;
+  });
+  $('run').addEventListener('click',()=>{running=!running;$('run').textContent=running?'Pause':'Resume';if(running){lastFrame=performance.now();accumulator=0;}});
+  $('reset').addEventListener('click',()=>{seedPopulation();running=true;$('run').textContent='Pause';lastFrame=performance.now();});
+  $('sound').addEventListener('click',()=>{
+    soundEnabled=!soundEnabled;$('sound').textContent='Sound: '+(soundEnabled?'On':'Off');
+    if(soundEnabled){initAudio();if(master)master.gain.setTargetAtTime(.32,audio.currentTime,.035);}
+    else if(master&&audio)master.gain.setTargetAtTime(.0001,audio.currentTime,.025);
+  });
+  $('gravity').addEventListener('input',e=>{gravityScale=Number(e.target.value)/100;});
+  window.addEventListener('keydown',e=>{
+    if(e.code==='Space'&&document.activeElement.tagName!=='INPUT'){e.preventDefault();$('run').click();}
+    if(e.key.toLowerCase()==='r'&&document.activeElement.tagName!=='INPUT')$('reset').click();
+  });
+  window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(resize,80);});
+  resize();lastFrame=performance.now();requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
