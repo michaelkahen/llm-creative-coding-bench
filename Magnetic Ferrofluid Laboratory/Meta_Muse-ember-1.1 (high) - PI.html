@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Magnetic Ferrofluid Laboratory</title>
+<style>
+ html,body{margin:0;height:100%;background:#08090d;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ canvas{display:block;width:100vw;height:100vh;cursor:grab}
+ .bar{position:fixed;left:14px;bottom:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;user-select:none;color:#cdd6e4;font-size:11px}
+ button{background:#151a24cc;color:#dbe6f5;border:1px solid #3a465c;border-radius:8px;padding:7px 11px;font:12px ui-monospace,monospace;cursor:pointer}
+ button.on{background:#28405e;color:#fff;border-color:#7fb2ff}
+ input[type=range]{width:110px;accent-color:#7fb2ff}
+ .hud{position:fixed;top:12px;left:14px;color:#dbe6f5;font-size:12px;letter-spacing:.12em;text-shadow:0 1px 6px #000;user-select:none}
+ .hint{color:#8ea2bd;text-shadow:0 1px 4px #000}
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="hud">FERROFLUID LABORATORY · drag magnets · red=N, blue=S poles</div>
+<div class="bar">
+ <button id="bAddN">+ N pole</button><button id="bAddS">+ S pole</button>
+ <button id="bFlip">Flip selected</button><button id="bDel">Remove selected</button>
+ <button id="bField" class="on">Field lines</button><button id="bPts">Show particles</button>
+ <label>strength <input id="rngStr" type="range" min="30" max="260" value="130"></label>
+ <label>viscosity <input id="rngVis" type="range" min="2" max="40" value="14"></label>
+ <label>gravity <input id="rngGrav" type="range" min="0" max="160" value="45"></label>
+ <span class="hint" id="hud2"></span>
+</div>
+<!--
+  (a) Forces: every particle feels (i) a magnetic force from the superposed
+      dipole-ish field of all poles - ferromagnetic fluid is pulled toward
+      regions of strong |B|, strongest near each pole, with a softened core so
+      nothing singularities; (ii) local fluid forces from neighbours found via
+      a spatial hash: short-range separation (pressure) when closer than the
+      rest spacing, cohesion when farther, which keeps the pool connected
+      instead of collapsing to points; (iii) viscosity damping + gentle gravity
+      + hard container walls.
+  (b) Neighbour search: particles are bucketed each frame into a uniform grid
+      (cell = interaction radius) stored as a head/next linked list in typed
+      arrays. Neighbour queries scan only the 3x3 cells around a particle -
+      O(n) expected work, never all-pairs.
+  (c) Surface: particle density is splatted onto a coarse grid, blurred once,
+      and thresholded with a smoothstep (metaball-style coverage). Shading uses
+      the density gradient as a surface normal plus the local field direction
+      for anisotropic highlights, giving a glossy black-metal look; where |B|
+      is strong, short strokes aligned with B are drawn over the surface edge
+      to read as field-driven spikes/ridges.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W,H;function resize(){W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;}addEventListener('resize',resize);resize();
+const NP=4200, REST=7, CELL=14;
+const px=new Float32Array(NP),py=new Float32Array(NP),vx=new Float32Array(NP),vy=new Float32Array(NP);
+let GWc,GHc,head,next,dens,dens2;
+function allocGrids(){
+  GWc=Math.ceil(W/CELL)+1;GHc=Math.ceil(H/CELL)+1;
+  head=new Int32Array(GWc*GHc);next=new Int32Array(NP);
+}
+allocGrids();
+// density surface grid (lower resolution, upscaled smoothly)
+const DW=180,DH=120,DWparse=3;
+const dent=new Float32Array(DW*DH), dent2=new Float32Array(DW*DH);
+const off=document.createElement('canvas');off.width=DW;off.height=DH;
+const octx=off.getContext('2d'),img=octx.createImageData(DW,DH);
+const magnets=[]; // {x,y,pol(+1 N / -1 S),r}
+function seedMagnets(){
+  magnets.length=0;
+  magnets.push({x:W*.30,y:H*.42,pol:1,r:26});
+  magnets.push({x:W*.72,y:H*.55,pol:-1,r:26});
+  magnets.push({x:W*.52,y:H*.22,pol:1,r:22});
+}
+function seedParticles(){
+  // pool settled along the bottom, slight random offsets
+  for(let i=0;i<NP;i++){
+    px[i]=20+Math.random()*(W-40);
+    py[i]=H*.55+Math.random()*(H*.42);
+    vx[i]=vy[i]=0;
+  }
+}
+seedMagnets();seedParticles();
+let selected=-1, showField=true, showParticles=false, dragMag=-1;
+const el=id=>document.getElementById(id);
+el('bAddN').onclick=()=>{if(magnets.length<6)magnets.push({x:W/2+(Math.random()-.5)*200,y:H/2+(Math.random()-.5)*160,pol:1,r:24});};
+el('bAddS').onclick=()=>{if(magnets.length<6)magnets.push({x:W/2+(Math.random()-.5)*200,y:H/2+(Math.random()-.5)*160,pol:-1,r:24});};
+el('bFlip').onclick=()=>{if(selected>=0)magnets[selected].pol*=-1;};
+el('bDel').onclick=()=>{if(selected>=0){magnets.splice(selected,1);selected=-1;}};
+el('bField').onclick=e=>{showField=!showField;e.target.classList.toggle('on',showField);};
+el('bPts').onclick=e=>{showParticles=!showParticles;e.target.classList.toggle('on',showParticles);};
+cv.addEventListener('pointerdown',e=>{
+  let best=-1,bd=1e9;
+  magnets.forEach((m,i)=>{const d=Math.hypot(m.x-e.clientX,m.y-e.clientY);if(d<bd){bd=d;best=i;}});
+  if(best>=0&&bd<magnets[best].r+16){dragMag=best;selected=best;cv.style.cursor='grabbing';}
+  else selected=-1;
+});
+cv.addEventListener('pointermove',e=>{
+  if(dragMag>=0){const m=magnets[dragMag];m.x=e.clientX;m.y=e.clientY;}
+});
+addEventListener('pointerup',()=>{dragMag=-1;cv.style.cursor='grab';});
+addEventListener('resize',()=>{allocGrids();seedParticles();seedMagnets();});
+const MAG_R=210; // magnetic influence radius
+function fieldAt(x,y,out){
+  // superposed softened pole fields: B ~ pol * poleDir * strength/(1+(d/R)^2)
+  let bx=0,by=0,str=el('rngStr').value|0;
+  for(const m of magnets){
+    const dx=x-m.x,dy=y-m.y,d2=dx*dx+dy*dy;
+    if(d2>MAG_R*MAG_R)continue;
+    const d=Math.sqrt(d2)+18; // softened core: no singularity at the pole
+    const f=m.pol*str*9000/(d*d) ;
+    bx+=dx/d*f; by+=dy/d*f;
+  }
+  out.x=bx;out.y=by;
+  return out;
+}
+const F={x:0,y:0};
+function rebuildHash(){
+  head.fill(-1);
+  for(let i=0;i<NP;i++){
+    const cx=Math.min(GWc-1,Math.max(0,(px[i]/CELL)|0)), cy=Math.min(GHc-1,Math.max(0,(py[i]/CELL)|0));
+    const c=cy*GWc+cx; next[i]=head[c]; head[c]=i;
+  }
+}
+function step(dt){
+  rebuildHash();
+  const visc=1-(el('rngVis').value|0)/100; // 0.60..0.98 retained velocity
+  const grav=el('rngGrav').value|0;
+  const damp=Math.pow(visc,dt*60);
+  for(let i=0;i<NP;i++){
+    let x=px[i],y=py[i],fx=0,fy=grav*0.14;
+    // magnetic pull toward strong-|B| regions: gradient approximated by attraction
+    // to each pole, weighted by 1/d^2 and softened; polarity flips field direction
+    // (used for surface strokes) but ferrofluid is drawn to both poles.
+    for(const m of magnets){
+      const dx=m.x-x,dy=m.y-y,d2=dx*dx+dy*dy;
+      if(d2>MAG_R*MAG_R)continue;
+      const d=Math.sqrt(d2);
+      const f=52000/(d+16)/(d+16)* (0.35+0.65*Math.min(1,d/120)); // capped near pole
+      const pull=f>26?26:f;
+      fx+=dx/(d||1)*pull*dt*60*0.016; fy+=dy/(d||1)*pull*dt*60*0.016;
+    }
+    // neighbour cohesion / separation via hash (local fluid behaviour)
+    const cx=Math.min(GWc-1,Math.max(0,(x/CELL)|0)), cy=Math.min(GHc-1,Math.max(0,(y/CELL)|0));
+    let cnt=0;
+    for(let gy=Math.max(0,cy-1);gy<=Math.min(GHc-1,cy+1);gy++)
+    for(let gx=Math.max(0,cx-1);gx<=Math.min(GWc-1,cx+1);gx++){
+      let j=head[gy*GWc+gx];
+      while(j!==-1){
+        if(j!==i){
+          const dx=px[j]-x,dy=py[j]-y,d2=dx*dx+dy*dy;
+          if(d2<CELL*CELL*2.2&&d2>0.01){
+            const d=Math.sqrt(d2);
+            const f=(d-REST)*0.9; // >REST: cohesion inward; <REST: separation outward
+            fx+=dx/d*f; fy+=dy/d*f; cnt++;
+          }
+        }
+        j=next[j];
+      }
+    }
+    fx*=0.22;fy*=0.22;
+    vx[i]=(vx[i]+fx*dt*22)*damp; vy[i]=(vy[i]+fy*dt*22)*damp;
+    // velocity cap: never runaway
+    const sp=Math.hypot(vx[i],vy[i]);
+    if(sp>420){vx[i]*=420/sp;vy[i]*=420/sp;}
+    x+=vx[i]*dt; y+=vy[i]*dt;
+    // container walls (laboratory dish)
+    const R=3;
+    if(x<R){x=R;vx[i]=Math.abs(vx[i])*.4;} if(x>W-R){x=W-R;vx[i]=-Math.abs(vx[i])*.4;}
+    if(y<R){y=R;vy[i]=Math.abs(vy[i])*.4;} if(y>H-R){y=H-R;vy[i]=-Math.abs(vy[i])*.4;}
+    px[i]=x;py[i]=y;
+  }
+}
+function buildSurface(){
+  dent.fill(0);
+  const sx=DW/W, sy=DH/H, RAD=2;
+  for(let i=0;i<NP;i++){
+    const cx=Math.round(px[i]*sx),cy=Math.round(py[i]*sy);
+    for(let dy=-RAD;dy<=RAD;dy++)for(let dx=-RAD;dx<=RAD;dx++){
+      const X=cx+dx,Y=cy+dy;if(X<0||Y<0||X>=DW||Y>=DH)continue;
+      const w=1-(dx*dx+dy*dy)/(RAD*RAD+1);
+      if(w>0)dent[Y*DW+X]+=w;
+    }
+  }
+  // one blur pass for metaball smoothness
+  for(let y=1;y<DH-1;y++)for(let x=1;x<DW-1;x++){
+    const i2=y*DW+x;
+    dent2[i2]=(dent[i2]*4+dent[i2-1]+dent[i2+1]+dent[i2-DW]+dent[i2+DW])/8;
+  }
+  const d=img.data;
+  for(let y=0;y<DH;y++)for(let x=0;x<DW;x++){
+    const i2=y*DW+x,o=i2*4;
+    const v=dent2[i2];
+    const cover=Math.max(0,Math.min(1,(v-2.1)/2.4)); // thresholded coverage
+    // normal from density gradient
+    const gx=(dent2[y*DW+Math.min(DW-1,x+1)]-dent2[y*DW+Math.max(0,x-1)]);
+    const gy=(dent2[Math.min(DH-1,y+1)*DW+x]-dent2[Math.max(0,y-1)*DW+x]);
+    fieldAt(x/sx,y/sy,F);
+    const bmag=Math.hypot(F.x,F.y);
+    const spec=Math.max(0,Math.min(1,bmag/90))*0.5 + Math.max(0,gx*-0.7+gy*-0.5)*0.4;
+    const hi=cover*(0.12+spec*0.9);
+    // glossy black-metal: near-black base, blue-grey specular sheen
+    d[o]=8+hi*165; d[o+1]=10+hi*180; d[o+2]=14+hi*205;
+    if(cover<=0){ // laboratory bench background
+      d[o]=10+ (y/DH)*10; d[o+1]=12+(y/DH)*10; d[o+2]=18+(y/DH)*14;
+    }
+    d[o+3]=255;
+  }
+  octx.putImageData(img,0,0);
+}
+function drawStrokesAndField(){
+  // spike/ridge strokes: short B-aligned strokes where field strong & on surface
+  ctx.lineWidth=1.4;ctx.strokeStyle='rgba(190,215,255,.5)';
+  ctx.beginPath();
+  for(let i=0;i<NP;i+=9){
+    fieldAt(px[i],py[i],F);
+    const b=Math.hypot(F.x,F.y);if(b>26){
+      const inv=1/b,L=4+Math.min(9,b*.08);
+      ctx.moveTo(px[i],py[i]);ctx.lineTo(px[i]+F.x*inv*L,py[i]+F.y*inv*L);
+    }
+  }
+  ctx.stroke();
+  if(showField){
+    ctx.strokeStyle='rgba(130,180,255,.24)';ctx.lineWidth=1;ctx.beginPath();
+    const GS=46;
+    for(let y=GS/2;y<H;y+=GS)for(let x=GS/2;x<W;x+=GS){
+      fieldAt(x,y,F);const b=Math.hypot(F.x,F.y);if(b<4)continue;
+      const inv=1/b,L=13;
+      ctx.moveTo(x-F.x*inv*L*.7,y-F.y*inv*L*.7);ctx.lineTo(x+F.x*inv*L*.7,y+F.y*inv*L*.7);
+    }
+    ctx.stroke();
+  }
+  if(showParticles){ctx.fillStyle='rgba(200,230,255,.55)';
+    for(let i=0;i<NP;i+=3)ctx.fillRect(px[i],py[i],2,2);}
+}
+function drawMagnets(){
+  magnets.forEach((m,i)=>{
+    ctx.save();ctx.translate(m.x,m.y);
+    if(i===selected){ctx.strokeStyle='rgba(255,255,255,.65)';ctx.setLineDash([4,4]);
+      ctx.beginPath();ctx.arc(0,0,m.r+9,0,6.283);ctx.stroke();ctx.setLineDash([]);}
+    const g=ctx.createLinearGradient(-m.r,0,m.r,0);
+    if(m.pol>0){g.addColorStop(0,'#c22');g.addColorStop(.5,'#7a1620');g.addColorStop(1,'#222a38');}
+    else{g.addColorStop(0,'#222a38');g.addColorStop(.5,'#16286a');g.addColorStop(1,'#26c');}
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(0,0,m.r,0,6.283);ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.55)';ctx.lineWidth=1.6;ctx.stroke();
+    ctx.fillStyle='#fff';ctx.font='bold 20px ui-monospace,monospace';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(m.pol>0?'N':'S',0,1);
+    ctx.restore();
+  });
+}
+let last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=(now-last)/1000;last=now;
+  dt=Math.min(dt,1/30); // capped timestep for stability
+  step(dt);buildSurface();
+  ctx.imageSmoothingEnabled=true;
+  ctx.drawImage(off,0,0,W,H);
+  drawStrokesAndField();drawMagnets();
+  el('hud2').textContent=NP+' particles · '+magnets.length+' magnets · drag a pole, double-click canvas adds North';
+}
+cv.addEventListener('dblclick',e=>{if(magnets.length<6)magnets.push({x:e.clientX,y:e.clientY,pol:e.shiftKey?-1:1,r:24});});
+requestAnimationFrame(frame);
+</script></body></html>

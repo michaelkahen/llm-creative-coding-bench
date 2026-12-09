@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mechanical Marble Orchestra</title>
+<style>
+ html,body{margin:0;height:100%;background:#0b0e14;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ canvas{display:block;width:100vw;height:100vh}
+ .bar{position:fixed;left:14px;bottom:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;user-select:none;color:#cdd8ea;font-size:11px}
+ button{background:#182030cc;color:#dbe6f5;border:1px solid #3d4e6e;border-radius:8px;padding:7px 12px;font:12px ui-monospace,monospace;cursor:pointer}
+ button.on{background:#2b4a73;color:#fff;border-color:#8fc0ff}
+ input[type=range]{width:100px;accent-color:#8fc0ff}
+ .hud{position:fixed;top:12px;left:14px;color:#dbe6f5;font-size:12px;letter-spacing:.08em;text-shadow:0 1px 6px #000;user-select:none}
+ .hint{color:#8ea6c8}
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="hud" id="hud">—</div>
+<div class="bar">
+ <button id="bStart" class="on">▶ Sound on / start</button>
+ <button id="bPause">⏸ Pause</button>
+ <button id="bReset">Reset</button>
+ <button id="bDrop">Drop 5 marbles</button>
+ <label>gravity <input id="rngG" type="range" min="200" max="2200" value="1050"></label>
+ <span class="hint">click canvas to drop a marble · click a bumper to strike it · C major pentatonic</span>
+</div>
+<!--
+  (a) Physics: marbles are integrated under gravity with a fixed 1/240s substep
+      accumulator (capped iterations, no spiral-of-death after tab switches).
+      Contacts are solved as impulses: relative velocity along the contact
+      normal is reversed with restitution, a tangential friction term is
+      applied, and a positional correction pushes penetrating bodies apart
+      along the normal (split by inverse mass) so nothing visibly sinks or
+      gains energy from overlap. Marble-marble broad phase uses a uniform
+      spatial hash, so cost stays near-linear in marble count.
+  (b) Music: each component owns a pitch from the C-major pentatonic ladder.
+      Impact speed sets gain (and a brighter filter for hard hits). Notes are
+      short synthesized envelopes (sine + harmonic, exp decay) created per
+      strike, with a hard cap on simultaneous voices and per-contact debounce
+      timestamps so resting marbles never machine-gun a note. Audio starts
+      only after the Start button (a user gesture), per autoplay rules.
+  (c) Stability: fixed stepping + capped substeps, velocity clamps, debounce,
+      voice limiting, bounded marble count with recycling at the basin, and
+      positional correction that removes penetration energy instead of adding.
+  Machine: 5 pitched ramps, pegs, 3 live bumpers, a seesaw whose angle/angular
+      velocity is driven by marble impact torque (impact-responsive, not
+      decorative), side funnels and a catch basin.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W,H;function resize(){W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;layout();}addEventListener('resize',resize);
+const SCALE=['C4','D4','E4','G4','A4','C5','D5','E5','G5','A5','C6'];
+const FREQ=[261.63,293.66,329.63,392.00,440.00,523.25,587.33,659.25,783.99,880.00,1046.50];
+const HUES=[210,190,160,130,95,60,35,280,320,200,45];
+const MAXM=46;
+let marbles=[],flashes=[],rings=[];
+let segs=[],pegs=[],bumpers=[];
+let seesaw=null;
+let paused=false,soundOn=true,actx=null,voices=0,spawnTimer=0;
+function seg(x1,y1,x2,y2,note,w){return{x1:x1,y1:y1,x2:x2,y2:y2,note:note||0,w:w||6,lastHit:{}};}
+function layout(){
+  segs=[];pegs=[];bumpers=[];flashes=[];rings=[];
+  const m=36;
+  // pitched ramps (zig-zag with gaps so marbles cascade down)
+  segs.push(seg(m,W*.20,W*.38,W*.30,0));
+  segs.push(seg(W*.46,W*.26,W*.78,W*.16,2));
+  segs.push(seg(W*.58,W*.40,W*.30,W*.52,4));
+  segs.push(seg(W*.20,W*.60,W*.52,W*.70,5));
+  segs.push(seg(W*.62,W*.74,W*.92,W*.64,7));
+  // funnel walls + basin floor
+  segs.push(seg(m,H*.86,W*.30,H*.94,9,8));
+  segs.push(seg(W*.72,H*.94,W-m,H*.86,9,8));
+  segs.push(seg(W*.30,H*.94,W*.72,H*.94,10,8));
+  segs.push(seg(m,m,m,H-m,0,8)); segs.push(seg(W-m,m,W-m,H-m,0,8)); // side walls (silent-ish note 0)
+  // pegs (static circles)
+  const pegPts=[[.30,.12],[.55,.36],[.82,.34],[.38,.66],[.66,.58],[.16,.48],[.88,.80]];
+  for(const p of pegPts)pegs.push({x:p[0]*W,y:p[1]*H,r:5,note:6+(Math.random()*3|0),lastHit:0});
+  // live bumpers
+  bumpers.push({x:W*.5,y:H*.30,r:13,note:8,flash:0,lastHit:0});
+  bumpers.push({x:W*.24,y:H*.78,r:13,note:9,flash:0,lastHit:0});
+  bumpers.push({x:W*.80,y:H*.18,r:13,note:7,flash:0,lastHit:0});
+  // seesaw: dynamic segment, pitched, pivots and tips under marble weight/impacts
+  seesaw={cx:W*.5,cy:H*.62,len:150,ang:-.18,av:0,note:3,lastHit:0,x1:0,y1:0,x2:0,y2:0};
+  updateSeesaw(0);
+}
+function updateSeesaw(dt){
+  if(!seesaw)return;
+  // gravity torque tends to level it; impacts add angular velocity in collisions
+  seesaw.av+=(-seesaw.ang*6 - seesaw.av*.9)*dt;
+  seesaw.ang+=seesaw.av*dt;
+  seesaw.ang=Math.max(-.65,Math.min(.65,seesaw.ang));
+  const dx=Math.cos(seesaw.ang)*seesaw.len/2,dy=Math.sin(seesaw.ang)*seesaw.len/2;
+  seesaw.x1=seesaw.cx-dx;seesaw.y1=seesaw.cy-dy;seesaw.x2=seesaw.cx+dx;seesaw.y2=seesaw.cy+dy;
+}
+function dropMarble(x,y){
+  if(marbles.length>=MAXM)return;
+  marbles.push({x:x,y:y,vx:(Math.random()-.5)*40,vy:0,r:6+Math.random()*3.5,
+    hue:HUES[(Math.random()*HUES.length)|0],trail:[],lastNoteT:{}});
+}
+function ensureAudio(){
+  if(actx)return;
+  try{actx=new(window.AudioContext||window.webkitAudioContext)();}catch(e){actx=null;}
+  if(actx&&actx.state==='suspended')actx.resume();
+}
+function playNote(noteIdx,speed,row){
+  const now=performance.now();
+  flashes.push({x:row.x,y:row.y,note:noteIdx,t:now});
+  rings.push({x:row.x,y:row.y,note:noteIdx,t:now,r:6});
+  if(!actx||!soundOn||voices>=10)return; // voice limit
+  const f=FREQ[Math.max(0,Math.min(FREQ.length-1,noteIdx))];
+  const g=Math.min(.5,.06+speed/900);
+  const t0=actx.currentTime;
+  const o1=actx.createOscillator(),o2=actx.createOscillator(),gn=actx.createGain(),fl=actx.createBiquadFilter();
+  o1.type='sine';o1.frequency.value=f;
+  o2.type='triangle';o2.frequency.value=f*2;
+  fl.type='lowpass';fl.frequency.value=900+Math.min(3500,speed*4); // harder hit = brighter
+  const g2=actx.createGain();g2.gain.value=.25;
+  gn.gain.setValueAtTime(0,t0);
+  gn.gain.linearRampToValueAtTime(g,t0+.004);
+  gn.gain.exponentialRampToValueAtTime(.0001,t0+.55);
+  o1.connect(fl);o2.connect(g2);g2.connect(fl);fl.connect(gn);gn.connect(actx.destination);
+  voices++;
+  const done=()=>{voices=Math.max(0,voices-1);try{o1.stop();o2.stop();}catch(e){}};
+  o1.start(t0);o2.start(t0);o1.stop(t0+.6);o2.stop(t0+.6);
+  o1.onended=done;
+}
+// contact with a segment (capsule). Returns impulse info via callback-ish object reused.
+const CONTACT={nx:0,ny:0,pen:0};
+function segContact(mb,s){
+  const dx=s.x2-s.x1,dy=s.y2-s.y1,L2=dx*dx+dy*dy||1;
+  let t=((mb.x-s.x1)*dx+(mb.y-s.y1)*dy)/L2;t=Math.max(0,Math.min(1,t));
+  const cx=s.x1+dx*t,cy=s.y1+dy*t;
+  let nx=mb.x-cx,ny=mb.y-cy;const d=Math.hypot(nx,ny);
+  const hw=(s.w||6)/2;
+  if(d>=mb.r+hw||d===0)return null;
+  nx/=d;ny/=d;
+  CONTACT.nx=nx;CONTACT.ny=ny;CONTACT.pen=mb.r+hw-d;CONTACT.cx=cx;CONTACT.cy=cy;CONTACT.tx=dx;CONTACT.ty=dy;
+  return CONTACT;
+}
+function collideSeg(mb,s,noteObj,isSeesaw){
+  const c=segContact(mb,s);if(!c)return 0;
+  // positional correction: push fully out along normal
+  mb.x+=c.nx*c.pen;mb.y+=c.ny*c.pen;
+  const vn=mb.vx*c.nx+mb.vy*c.ny;
+  if(vn<0){
+    const rest=isSeesaw?.35:.42;
+    mb.vx-=(1+rest)*vn*c.nx; mb.vy-=(1+rest)*vn*c.ny;
+    // friction along tangent
+    const tx=-c.ny,ty=c.nx,vt=mb.vx*tx+mb.vy*ty;
+    mb.vx-=tx*vt*.08;mb.vy-=ty*vt*.08;
+    const speed=-vn;
+    if(isSeesaw&&seesaw){
+      // torque from impact point offset from pivot -> tips the seesaw
+      const offx=c.cx-seesaw.cx,offy=c.cy-seesaw.cy;
+      seesaw.av+=(offx*c.ny* -speed*.0016 + (mb.vx*.002));
+      noteObj(seesaw,speed,c);
+      return speed;
+    }
+    noteObj(null,speed,c);
+    return speed;
+  }
+  return 0;
+}
+function physStep(dt){
+  const grav=parseFloat(document.getElementById('rngG').value)||1050;
+  // broad phase: uniform hash for marble-marble
+  const CELL=28, gw=Math.ceil(W/CELL)+1, gh=Math.ceil(H/CELL)+1;
+  const head=new Int32Array(gw*gh).fill(-1), nxt=new Int32Array(Math.max(1,marbles.length));
+  marbles.forEach((mb,i)=>{
+    const cx=Math.max(0,Math.min(gw-1,(mb.x/CELL)|0)),cy=Math.max(0,Math.min(gh-1,(mb.y/CELL)|0));
+    const c=cy*gw+cx;nxt[i]=head[c];head[c]=i;
+  });
+  const now=performance.now();
+  for(let i=0;i<marbles.length;i++){
+    const mb=marbles[i];
+    mb.vy+=grav*dt; mb.vx*=.999;mb.vy*=.9995;
+    const sp=Math.hypot(mb.vx,mb.vy);if(sp>1600){mb.vx*=1600/sp;mb.vy*=1600/sp;}
+    mb.x+=mb.vx*dt;mb.y+=mb.vy*dt;
+    mb.trail.push({x:mb.x,y:mb.y});if(mb.trail.length>10)mb.trail.shift();
+    // static segments
+    for(const s of segs){
+      collideSeg(mb,s,(so,speed,c)=>{
+        if(speed<55)return;
+        const key='s'+s.note+'_'+((c.cx/40)|0);
+        if(mb.lastNoteT[key]&&now-mb.lastNoteT[key]<140)return; // debounce resting contacts
+        mb.lastNoteT[key]=now; playNote(s.note,speed,c);
+      },false);
+    }
+    // seesaw
+    if(seesaw)collideSeg(mb,seesaw,(so,speed,c)=>{
+      if(speed<40)return;const k='seesaw';
+      if(mb.lastNoteT[k]&&now-mb.lastNoteT[k]<160)return;mb.lastNoteT[k]=now;
+      playNote(seesaw.note,speed,c);
+    },true);
+    // pegs
+    for(const p of pegs){
+      const dx=mb.x-p.x,dy=mb.y-p.y,rr=mb.r+p.r,d=Math.hypot(dx,dy);
+      if(d<rr&&d>0){
+        const nx=dx/d,ny=dy/d,pen=rr-d;
+        mb.x+=nx*pen;mb.y+=ny*pen;
+        const vn=mb.vx*nx+mb.vy*ny;
+        if(vn<0){mb.vx-=1.55*vn*nx;mb.vy-=1.55*vn*ny;
+          if(-vn>55&&now-p.lastHit>160){p.lastHit=now;playNote(p.note,-vn,{x:p.x,y:p.y});}}
+      }
+    }
+    // bumpers (lively restitution)
+    for(const b of bumpers){
+      const dx=mb.x-b.x,dy=mb.y-b.y,rr=mb.r+b.r,d=Math.hypot(dx,dy);
+      if(d<rr&&d>0){
+        const nx=dx/d,ny=dy/d,pen=rr-d;
+        mb.x+=nx*pen;mb.y+=ny*pen;
+        const vn=mb.vx*nx+mb.vy*ny;
+        if(vn<0){
+          mb.vx-=1.9*vn*nx;mb.vy-=1.9*vn*ny;
+          mb.vx+=nx*60;mb.vy+=ny*60;
+          b.flash=1;
+          if(-vn>40&&now-b.lastHit>150){b.lastHit=now;playNote(b.note,-vn,{x:b.x,y:b.y});}
+        }
+      }
+    }
+    // marble-marble via hash neighbours
+    const cx=Math.max(0,Math.min(gw-1,(mb.x/CELL)|0)),cy=Math.max(0,Math.min(gh-1,(mb.y/CELL)|0));
+    for(let gy=Math.max(0,cy-1);gy<=Math.min(gh-1,cy+1);gy++)
+    for(let gx=Math.max(0,cx-1);gx<=Math.min(gw-1,cx+1);gx++){
+      let j=head[gy*gw+gx];
+      while(j!==-1){
+        if(j>i){
+          const o=marbles[j],dx=o.x-mb.x,dy=o.y-mb.y,rr=mb.r+o.r,d=Math.hypot(dx,dy);
+          if(d<rr&&d>0){
+            const nx=dx/d,ny=dy/d,pen=(rr-d)/2;
+            mb.x-=nx*pen;mb.y-=ny*pen;o.x+=nx*pen;o.y+=ny*pen;
+            const rvx=o.vx-mb.vx,rvy=o.vy-mb.vy,vn=rvx*nx+rvy*ny;
+            if(vn<0){
+              const e=.55,imp=-(1+e)*vn/2;
+              mb.vx-=imp*nx;mb.vy-=imp*ny;o.vx+=imp*nx;o.vy+=imp*ny;
+              if(-vn>120&&now-(mb._clack||0)>200){mb._clack=now;playNote(1,-vn,{x:(mb.x+o.x)/2,y:(mb.y+o.y)/2});}
+            }
+          }
+        }
+        j=nxt[j];
+      }
+    }
+  }
+  updateSeesaw(dt);
+  // recycle marbles that somehow escape (bottom basin drains)
+  marbles=marbles.filter(mb=>mb.y<H+40&&isFinite(mb.x)&&isFinite(mb.y));
+  for(const b of bumpers)b.flash*=Math.pow(.02,dt*4);
+}
+function draw(){
+  ctx.fillStyle='#0b0e14';ctx.fillRect(0,0,W,H);
+  // backdrop glow
+  const g=ctx.createRadialGradient(W/2,H*.35,60,W/2,H*.4,Math.max(W,H)*.7);
+  g.addColorStop(0,'rgba(40,60,110,.35)');g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  const now=performance.now();
+  // expanding note rings
+  rings=rings.filter(r=>now-r.t<700);
+  for(const r of rings){
+    const k=(now-r.t)/700;
+    ctx.strokeStyle=`hsla(${HUES[r.note]},90%,70%,${(1-k)*.7})`;ctx.lineWidth=2;
+    ctx.beginPath();ctx.arc(r.x,r.y,6+k*34,0,6.283);ctx.stroke();
+  }
+  // segments, coloured by pitch
+  ctx.lineCap='round';
+  for(const s of segs){
+    ctx.strokeStyle=`hsl(${HUES[s.note]},70%,58%)`;ctx.lineWidth=s.w||6;
+    ctx.beginPath();ctx.moveTo(s.x1,s.y1);ctx.lineTo(s.x2,s.y2);ctx.stroke();
+    ctx.fillStyle='rgba(255,255,255,.75)';ctx.font='9px ui-monospace,monospace';ctx.textAlign='center';
+    ctx.fillText(SCALE[s.note],(s.x1+s.x2)/2,(s.y1+s.y2)/2-9);
+  }
+  // pegs
+  for(const p of pegs){
+    ctx.fillStyle=`hsl(${HUES[p.note]},80%,68%)`;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,6.283);ctx.fill();
+  }
+  // seesaw (dynamic component) + pivot
+  if(seesaw){
+    ctx.strokeStyle=`hsl(${HUES[seesaw.note]},85%,65%)`;ctx.lineWidth=8;
+    ctx.beginPath();ctx.moveTo(seesaw.x1,seesaw.y1);ctx.lineTo(seesaw.x2,seesaw.y2);ctx.stroke();
+    ctx.fillStyle='#dbe6f5';ctx.beginPath();ctx.arc(seesaw.cx,seesaw.cy,7,0,6.283);ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.8)';ctx.font='9px ui-monospace,monospace';ctx.textAlign='center';
+    ctx.fillText(SCALE[seesaw.note],seesaw.cx,seesaw.cy-14);
+  }
+  // bumpers with flash
+  for(const b of bumpers){
+    const f=b.flash||0;
+    ctx.fillStyle=`hsl(${HUES[b.note]},85%,${55+f*35}%)`;
+    ctx.beginPath();ctx.arc(b.x,b.y,b.r+f*3,0,6.283);ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=1.4;ctx.stroke();
+    ctx.fillStyle='#fff';ctx.font='bold 10px ui-monospace,monospace';ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(SCALE[b.note],b.x,b.y);
+  }
+  // marble trails + bodies
+  for(const mb of marbles){
+    ctx.strokeStyle=`hsla(${mb.hue},80%,65%,.35)`;ctx.lineWidth=2;ctx.beginPath();
+    mb.trail.forEach((p,i)=>{if(i===0)ctx.moveTo(p.x,p.y);else ctx.lineTo(p.x,p.y);});
+    ctx.stroke();
+    const gr=ctx.createRadialGradient(mb.x-mb.r*.3,mb.y-mb.r*.3,1,mb.x,mb.y,mb.r);
+    gr.addColorStop(0,'#ffffff');gr.addColorStop(.35,`hsl(${mb.hue},85%,70%)`);gr.addColorStop(1,`hsl(${mb.hue},80%,38%)`);
+    ctx.fillStyle=gr;ctx.beginPath();ctx.arc(mb.x,mb.y,mb.r,0,6.283);ctx.fill();
+  }
+  flashes=flashes.filter(f=>now-f.t<350);
+  for(const f of flashes){
+    const k=(now-f.t)/350;
+    ctx.fillStyle=`hsla(${HUES[f.note]},100%,80%,${(1-k)*.9})`;
+    ctx.font='bold 15px ui-monospace,monospace';ctx.textAlign='center';
+    ctx.fillText(SCALE[f.note],f.x,f.y-14-k*22);
+  }
+}
+const hud=document.getElementById('hud');
+let acc=0,last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=(now-last)/1000;last=now;
+  if(dt>.25)dt=.25; // cap catch-up after tab suspension
+  if(!paused){
+    acc+=dt;const hstep=1/240;let n=0;
+    while(acc>=hstep&&n<40){physStep(hstep);acc-=hstep;n++;}
+    if(n>=40)acc=0;
+    spawnTimer-=dt;
+    if(spawnTimer<=0){spawnTimer=.45;dropMarble(W*.5+(Math.random()-.5)*W*.5,26);}
+    draw();
+  }
+  hud.textContent=`marbles ${marbles.length}/${MAXM} · voices ${voices} · scale C major pentatonic${paused?' · PAUSED':''}${soundOn?'':' · SOUND OFF'}`;
+}
+document.getElementById('bStart').onclick=function(){ensureAudio();soundOn=true;paused=false;this.classList.add('on');};
+document.getElementById('bPause').onclick=function(){paused=!paused;this.classList.toggle('on',paused);};
+document.getElementById('bReset').onclick=()=>{marbles=[];flashes=[];rings=[];};
+document.getElementById('bDrop').onclick=()=>{for(let i=0;i<5;i++)dropMarble(Math.random()*W,30+i*8);};
+cv.addEventListener('pointerdown',e=>{
+  // strike a bumper if clicked, else drop a marble there
+  let struck=false;
+  for(const b of bumpers){if(Math.hypot(b.x-e.clientX,b.y-e.clientY)<b.r+10){ensureAudio();b.flash=1;playNote(b.note,700,{x:b.x,y:b.y});struck=true;}}
+  if(!struck){ensureAudio();dropMarble(e.clientX,e.clientY);}
+});
+layout();resize();
+for(let i=0;i<10;i++)dropMarble(W*.2+Math.random()*W*.6,24+i*12);
+requestAnimationFrame(frame);
+</script></body></html>

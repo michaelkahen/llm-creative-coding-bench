@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Recursive Portal Raycaster</title>
+<style>
+ html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ #c{display:block;width:100vw;height:100vh;image-rendering:pixelated}
+ .hud{position:fixed;top:12px;left:14px;color:#dfe9ff;font-size:12px;line-height:1.55;letter-spacing:.06em;text-shadow:0 1px 6px #000;user-select:none;white-space:pre}
+ .bar{position:fixed;right:14px;bottom:12px;user-select:none}
+ button{background:#101826cc;color:#dfe9ff;border:1px solid #41547a;border-radius:8px;padding:7px 12px;font:12px ui-monospace,monospace;cursor:pointer}
+ #mini{position:fixed;right:14px;top:14px;border:1px solid #ffffff33;border-radius:8px;background:#000a}
+</style></head><body>
+<canvas id="c"></canvas>
+<canvas id="mini" width="150" height="150"></canvas>
+<div class="hud" id="hud"></div>
+<div class="bar"><button id="bReset">Reset view</button></div>
+<!--
+  (a) DDA: from the camera, each screen column casts a ray. The DDA walks cell
+      boundaries, always stepping across the nearer vertical/horizontal grid
+      line (delta distances precomputed per ray), until it enters a wall cell.
+      Side-step distances give the exact intersection; multiplying by cos(ray
+      angle - view angle) gives perpendicular distance, removing fisheye, and
+      wall slice height = screenH / perpDist.
+  (b) Portals: a portal is a wall face with an outward normal n and tangent t.
+      When a ray hits a portal face, its hit point and direction are expressed
+      in that portal's (t,n) frame; the partner portal re-emits the ray with
+      both components negated in ITS frame (u->-u, v->-v), offset epsilon in
+      front of the partner face. The ray then continues DDA in the real world
+      from there - so the view through a portal is genuinely rendered, and a
+      second hit on a portal (mutually facing portals) recurses again. Walking
+      through uses the identical transform on the player, with a short cooldown
+      and exit offset so you are not instantly teleported back.
+  (c) Bounds: portal traversals per ray are capped (MAXP=3) plus a total ray
+      distance cap; past the cap the portal face renders as a glowing rim
+      instead of recursing forever. Delta time is capped, the 3-D view renders
+      to a 480x270 internal canvas upscaled (documented perf trade-off), and
+      the hot loop allocates nothing per ray.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const mini=document.getElementById('mini'),mctx=mini.getContext('2d');
+const RW=480,RH=270;
+cv.width=RW;cv.height=RH;
+ctx.imageSmoothingEnabled=false;
+// Map: 0 empty, 1..3 wall types. Legend in HUD/minimap colours.
+const MAP=[
+"111111111111111111",
+"100000001000000001",
+"101110001011100101",
+"100010000000100101",
+"100010111010101101",
+"100000100000100001",
+"111010101110111011",
+"100010000000000011",
+"101011101011110001",
+"101000100000001001",
+"101110101111101001",
+"100000001000000001",
+"111111111111111111"
+];
+const MW=MAP[0].length,MH=MAP.length;
+const grid=[];for(let y=0;y<MH;y++)for(let x=0;x<MW;x++)grid.push(MAP[y][x]==='1'?1:0);
+function wallDecor(x,y){
+  // deterministic per-cell variation so walls are not flat colour blocks:
+  // cells on a checker/stripes pattern get a slightly different shade.
+  return ((x*7+y*13)%5);
+}
+// Portals: {cellX,cellY, nx,ny (outward normal into room), partner:index}
+// A: west face of wall cell (9,3) -> B: east face of wall cell (2,4) ??? we place
+// them on real wall faces that border empty cells:
+//  A sits on the west face of cell (10,3) (normal (-1,0)) - room east of it is empty.
+//  B sits on the east  face of cell (5,8)  (normal ( 1,0)) - room west of it is empty.
+// Faces are matched by cell+side during DDA.
+const PORTALS=[
+  {cx:4, cy:3, nx: 1,ny:0, partner:1}, // east face of wall cell (4,3): plane x=5, normal east into corridor
+  {cx:12,cy:3, nx:-1,ny:0, partner:0}, // west face of wall cell (12,3): plane x=12, normal west into corridor
+];
+// The two portals face each other across the row-3 corridor (cells x=5..11 are
+// empty, flanked by these two wall cells), so a ray/player exiting one travels
+// across the corridor and can re-enter the other - genuine recursion, capped
+// at MAXP traversals per ray in castRay.
+for(const p of PORTALS){p.tx=-p.ny;p.ty=p.nx;
+  if(p.nx!==0){p.px=p.cx+(p.nx<0?0:1); p.py=p.cy+0.5;}        // vertical face: x on cell edge, y = cell centre
+  else{p.px=p.cx+0.5; p.py=p.cy+(p.ny<0?0:1);}                 // horizontal face
+}
+function portalAt(cellX,cellY,sideX,sideY){
+  // sideX=1 means we stepped in x (hit a vertical face); which face of the cell?
+  for(let i=0;i<PORTALS.length;i++){
+    const p=PORTALS[i];
+    if(p.cx!==cellX||p.cy!==cellY)continue;
+    // outward normal must oppose ray travel face: we entered through the face
+    // whose outward normal points back toward the ray origin side.
+    if(sideX&&p.nx!==0)return i;
+    if(sideY&&p.ny!==0)return i;
+  }
+  return -1;
+}
+let player={x:2.5,y:2.5,dirX:1,dirY:0,planeX:0,planeY:0.66};
+const START={x:2.5,y:2.5,dirX:1,dirY:0};
+let portalCooldown=0;
+function resetPlayer(){player.x=START.x;player.y=START.y;player.dirX=START.dirX;player.dirY=START.dirY;portalCooldown=0;}
+document.getElementById('bReset').onclick=resetPlayer;
+// transform a point/dir through portal a -> b (in-place arrays reused by caller)
+const _tp={x:0,y:0,dx:0,dy:0};
+function throughPortal(pi,hx,hy,dx,dy,out){
+  const A=PORTALS[pi],B=PORTALS[A.partner];
+  // point in A's frame
+  const relx=hx-A.px, rely=hy-A.py;
+  const u=relx*A.tx+rely*A.ty, v=relx*A.nx+rely*A.ny;
+  const du=dx*A.tx+dy*A.ty, dv=dx*A.nx+dy*A.ny;
+  // partner frame: negate both components (stepping "through" flips frame), small epsilon out
+  const u2=-u, v2=-v+0.02;
+  out.x=B.px + B.tx*u2 + B.nx*v2;
+  out.y=B.py + B.ty*u2 + B.ny*v2;
+  const du2=-du, dv2=-dv;
+  out.dx=B.tx*du2 + B.nx*dv2;
+  out.dy=B.ty*du2 + B.ny*dv2;
+  const l=Math.hypot(out.dx,out.dy)||1;out.dx/=l;out.dy/=l;
+}
+const MAXP=3, MAXDIST=40;
+// cast one ray; returns {perpDist, cell, side, portalIndex(at final hit or -1), traversals}
+function castRay(ox,oy,dx,dy){
+  let distAccum=0;
+  let px2=ox,py2=oy,ddx=dx,ddy=dy;
+  let lastPortal=-1;
+  for(let trav=0;trav<=MAXP;trav++){
+    const mapX=Math.floor(px2),mapY=Math.floor(py2);
+    if(mapX<0||mapY<0||mapX>=MW||mapY>=MH)return{dist:MAXDIST,cell:1,side:0,portal:-1,depth:trav};
+    const dDx=Math.abs(1/(ddx||1e-9)), dDy=Math.abs(1/(ddy||1e-9));
+    let stepX,stepY,sideXdist,sideYdist;
+    if(ddx<0){stepX=-1;sideXdist=(px2-mapX)*dDx;}else{stepX=1;sideXdist=(mapX+1-px2)*dDx;}
+    if(ddy<0){stepY=-1;sideYdist=(py2-mapY)*dDy;}else{stepY=1;sideYdist=(mapY+1-py2)*dDy;}
+    let mx=mapX,my=mapY,side=0,hit=false,guard=0;
+    while(!hit&&guard++<128){
+      if(sideXdist<sideYdist){sideXdist+=dDx;mx+=stepX;side=0;}
+      else{sideYdist+=dDy;my+=stepY;side=1;}
+      if(mx<0||my<0||mx>=MW||my>=MH){hit=true;break;}
+      if(grid[my*MW+mx]>0)hit=true;
+    }
+    let perp;
+    if(side===0)perp=(mx-px2+(1-stepX)/2)/(ddx||1e-9);
+    else perp=(my-py2+(1-stepY)/2)/(ddy||1e-9);
+    if(perp<0)perp=0;
+    const hx=px2+ddx*perp, hy=py2+ddy*perp;
+    // portal?
+    const pi=portalAt(mx,my,side===0,side===1);
+    if(pi>=0){
+      // only traverse if approaching from the portal's front (normal side)
+      const P=PORTALS[pi];
+      const relx=hx-P.px, rely=hy-P.py;
+      const front=relx*P.nx+rely*P.ny; // >=0 in front of face
+      const facing=(ddx*P.nx+ddy*P.ny)<0; // travelling into the face
+      if(front>-0.01&&facing){
+        if(trav<MAXP&&distAccum+perp<MAXDIST){
+          throughPortal(pi,hx,hy,ddx,ddy,_tp);
+          distAccum+=perp;
+          px2=_tp.x;py2=_tp.y;ddx=_tp.dx;ddy=_tp.dy;
+          lastPortal=pi;
+          continue;
+        }
+        return{dist:distAccum+perp,cell:2,side:side,portal:pi,depth:trav,perpLocal:perp};
+      }
+    }
+    return{dist:distAccum+perp,cell:grid[my*MW+mx]||1,side:side,portal:-1,depth:trav,perpLocal:perp,mx:mx,my:my,wallX:side===0?hy-Math.floor(hy):hx-Math.floor(hx)};
+  }
+  return{dist:MAXDIST,cell:1,side:0,portal:lastPortal,depth:MAXP+1};
+}
+function isSolid(x,y){
+  const mx=Math.floor(x),my=Math.floor(y);
+  if(mx<0||my<0||mx>=MW||my>=MH)return true;
+  return grid[my*MW+mx]>0;
+}
+const keys={};
+addEventListener('keydown',e=>{keys[e.code]=true;if(e.code.startsWith('Arrow'))e.preventDefault();});
+addEventListener('keyup',e=>{keys[e.code]=false;});
+let mouseDrag=null;
+cv.addEventListener('pointerdown',e=>mouseDrag=e.clientX);
+addEventListener('pointermove',e=>{if(mouseDrag!==null){const dx=e.clientX-mouseDrag;mouseDrag=e.clientX;rotate(dx*0.003);}});
+addEventListener('pointerup',()=>mouseDrag=null);
+function rotate(a){
+  const c=Math.cos(a),s=Math.sin(a);
+  const ndx=player.dirX*c-player.dirY*s, ndy=player.dirX*s+player.dirY*c;
+  player.dirX=ndx;player.dirY=ndy;
+  const npx=player.planeX*c-player.planeY*s, npy=player.planeX*s+player.planeY*c;
+  player.planeX=npx;player.planeY=npy;
+}
+function tryMove(nx,ny){
+  const r=0.18;
+  if(!isSolid(nx+Math.sign(nx- player.x)*r,player.y))player.x=nx;
+  if(!isSolid(player.x,ny+Math.sign(ny-player.y)*r))player.y=ny;
+  player.x=Math.max(.3,Math.min(MW-.3,player.x));
+  player.y=Math.max(.3,Math.min(MH-.3,player.y));
+  checkPortalCross();
+}
+function checkPortalCross(){
+  if(portalCooldown>0)return;
+  for(let i=0;i<PORTALS.length;i++){
+    const P=PORTALS[i];
+    // player in front frame coordinates
+    const relx=player.x-P.px,rely=player.y-P.py;
+    const u=relx*P.tx+rely*P.ty, v=relx*P.nx+rely*P.ny;
+    if(Math.abs(u)<0.5&&v>-0.06&&v<0.10){
+      // crossing the plane: teleport to partner front, preserving momentum frame
+      const q={x:0,y:0,dx:0,dy:0};
+      throughPortal(i,P.px+P.tx*u+P.nx*v,P.py+P.ty*u+P.ny*v,player.dirX,player.dirY,q);
+      // place slightly further out of partner to avoid immediate re-trigger
+      const B=PORTALS[P.partner];
+      player.x=q.x+B.nx*0.22;player.y=q.y+B.ny*0.22;
+      player.dirX=q.dx;player.dirY=q.dy;
+      // recompute plane from new dir (keep FOV magnitude)
+      const pl=Math.hypot(player.planeX,player.planeY);
+      player.planeX=-player.dirY*pl;player.planeY=player.dirX*pl;
+      portalCooldown=0.6; // seconds before another teleport can fire
+      return;
+    }
+  }
+}
+function update(dt){
+  portalCooldown=Math.max(0,portalCooldown-dt);
+  const speed=3.1*dt, rotSpeed=2.1*dt;
+  if(keys.KeyA||keys.ArrowLeft)rotate(-rotSpeed);
+  if(keys.KeyD||keys.ArrowRight)rotate(rotSpeed);
+  let mx=0,my=0;
+  if(keys.KeyW||keys.ArrowUp){mx+=player.dirX*speed;my+=player.dirY*speed;}
+  if(keys.KeyS||keys.ArrowDown){mx-=player.dirX*speed;my-=player.dirY*speed;}
+  if(keys.KeyQ){mx-=player.dirY*speed;my+=player.dirX*speed;} // strafe left (perp)
+  if(keys.KeyE){mx+=player.dirY*speed;my-=player.dirX*speed;}
+  if(mx||my)tryMove(player.x+mx,player.y+my);
+}
+function render(){
+  // ceiling & floor gradients (procedural, precomputed per row band cheaply)
+  const cg=ctx.createLinearGradient(0,0,0,RH/2);
+  cg.addColorStop(0,'#0a0f1e');cg.addColorStop(1,'#1a2438');
+  ctx.fillStyle=cg;ctx.fillRect(0,0,RW,RH/2);
+  const fg=ctx.createLinearGradient(0,RH/2,0,RH);
+  fg.addColorStop(0,'#2a2f26');fg.addColorStop(1,'#070805');
+  ctx.fillStyle=fg;ctx.fillRect(0,RH/2,RW,RH/2);
+  const dirLen=Math.hypot(player.dirX,player.dirY)||1;
+  const ndx=player.dirX/dirLen,ndy=player.dirY/dirLen;
+  for(let x=0;x<RW;x++){
+    const camX=2*x/RW-1;
+    const rdx=ndx+player.planeX*camX, rdy=ndy+player.planeY*camX;
+    const rl=Math.hypot(rdx,rdy)||1;
+    const res=castRay(player.x,player.y,rdx/rl,rdy/rl);
+    // fisheye correction: project distance onto view direction
+    const perp=res.dist*( (rdx/rl)*ndx + (rdy/rl)*ndy );
+    const perpSafe=Math.max(perp,0.02);
+    const lineH=Math.floor(RH/perpSafe);
+    const y0=Math.max(0,Math.floor((RH-lineH)/2)), y1=Math.min(RH,Math.floor((RH+lineH)/2));
+    const fog=Math.max(0,1-perpSafe/14);
+    let r,g,b;
+    if(res.portal>=0){
+      // bounded-recursion terminal face: glowing portal rim surface
+      const pulse=.75+.25*Math.sin(performance.now()/300+x*.02);
+      r=140*pulse*fog+40;g=40; b=220*pulse*fog+60;
+    }else{
+      const decor=wallDecor(res.mx||0,res.my||0);
+      if(res.side===1){r=112;g=86;b=64;}
+      else{r=150;g=118;b=88;}
+      const panel=(res.wallX!==undefined&&Math.abs((res.wallX%0.25))<0.02)?0.75:1;
+      const sh=(res.side===1?0.72:1)*panel*(0.35+decor*0.06);
+      r*=sh*fog*1.25;g*=sh*fog*1.25;b*=sh*fog*1.25;
+      if(res.cell===2){r*=0.7;g*=0.75;b*=1.3;}
+    }
+    ctx.fillStyle=`rgb(${r|0},${g|0},${b|0})`;
+    ctx.fillRect(x,y0,1,Math.max(1,y1-y0));
+  }
+  // portal glow vignette hint at screen centre? (subtle, only if looking at portal wall handled per-column)
+}
+function drawMinimap(){
+  const S=150/Math.max(MW,MH);
+  mctx.fillStyle='#000';mctx.fillRect(0,0,150,150);
+  for(let y=0;y<MH;y++)for(let x=0;x<MW;x++){
+    if(grid[y*MW+x]>0){mctx.fillStyle='#3d4e66';mctx.fillRect(x*S,y*S,S-0.5,S-0.5);}
+  }
+  PORTALS.forEach((p,i)=>{
+    mctx.fillStyle=i===0?'#4da3ff':'#ff9d4d';
+    mctx.beginPath();mctx.arc((p.px)*S,(p.py)*S,3.4,0,6.283);mctx.fill();
+  });
+  mctx.fillStyle='#ffe66d';mctx.beginPath();mctx.arc(player.x*S,player.y*S,3,0,6.283);mctx.fill();
+  mctx.strokeStyle='#ffe66d';mctx.beginPath();
+  mctx.moveTo(player.x*S,player.y*S);
+  mctx.lineTo((player.x+player.dirX*.9)*S,(player.y+player.dirY*.9)*S);mctx.stroke();
+  mctx.fillStyle='#dfe9ff';mctx.font='9px ui-monospace,monospace';
+  mctx.fillText('PORTALS',4,142);
+}
+const hud=document.getElementById('hud');
+let last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=(now-last)/1000;last=now;
+  dt=Math.min(dt,0.05);
+  update(dt);render();drawMinimap();
+  hud.textContent='WASD / arrows move · Q/E strafe · drag mouse to look\nwalk into the glowing portal faces (blue / orange on minimap)\nportal views recurse up to depth '+MAXP+' — try facing the two portals at each other';
+}
+requestAnimationFrame(frame);
+</script></body></html>

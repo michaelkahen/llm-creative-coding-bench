@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>mkahen — ASCII Twirl</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060f;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh}
+  .hint{position:fixed;left:14px;bottom:12px;color:#8fa3ff88;font:12px ui-monospace,Menlo,monospace;letter-spacing:.15em;user-select:none}
+</style></head><body>
+<canvas id="c"></canvas><div class="hint">M K A H E N · ASCII TWIRL</div>
+<!--
+  Technique: every '#' pixel of a hand-made 5x7 ASCII font becomes a 3-D point
+  (x,y,z), extruded through three z-layers. Each frame all points are rotated
+  about the Y axis, perspective-projected, and drawn as a single monospace
+  character whose glyph density and hue depend on the rotated z (facing).
+  Edge-on the word compresses to a lattice of depth layers instead of merely
+  rotating as a flat picture; facing away, characters dim and swap density.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'), ctx=cv.getContext('2d');
+let W,H,CW=9,CH=16,COLS,ROWS;
+// Hand-crafted 5x7 bitmap font for m,k,a,h,e,n ('#' = lit cell)
+const FONT={
+ m:[".....","##.##","#.#.#","#.#.#","#.#.#","#.#.#","#.#.#"],
+ k:["#....","#..#.","#.#..","##...","#.#..","#..#.","#...."],
+ a:[".###.","....#",".####","#...#","#...#","#...#",".####"],
+ h:["#....","#....","#.##.","##..#","#...#","#...#","#...#"],
+ e:[".###.","#...#","#####","#....","#....","#....",".###."],
+ n:[".....","##.##","#...#","#...#","#...#","#...#","#...#"]
+};
+const WORD="mkahen";
+// Build 3-D point cloud: extrude the flat glyphs through z layers for thickness.
+const pts=[]; const LW=5,GAP=2,WW=WORD.length*(LW+GAP)-GAP;
+for(let li=0;li<WORD.length;li++){
+  const g=FONT[WORD[li]], ox=li*(LW+GAP);
+  for(let y=0;y<g.length;y++)for(let x=0;x<g[y].length;x++){
+    if(g[y][x]!=='#')continue;
+    for(const z of [-1.6,0,1.6]) pts.push({x:ox+x-WW/2,y:y-3,z:z,li:li});
+  }
+}
+// Twinkling background stars (secondary effect, drawn as '.'/':' glyphs)
+const stars=[]; for(let i=0;i<160;i++)stars.push({x:Math.random(),y:Math.random(),p:Math.random()*6.28,s:Math.random()<.8?'.':':'});
+function resize(){
+  W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;
+  COLS=Math.floor(W/CW);ROWS=Math.floor(H/CH);
+}
+addEventListener('resize',resize);resize();
+const RAMP=" .:-=+*#%@"; // sparse -> dense density ramp by facing/brightness
+let angle=0,last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min(.05,(now-last)/1000);last=now;
+  angle+=dt*1.35; // continuous Y-axis twirl (~77deg/s)
+  ctx.fillStyle='#05060f';ctx.fillRect(0,0,W,H);
+  ctx.font='bold '+CH+'px ui-monospace,Menlo,Consolas,monospace';
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  const t=now/1000;
+  // stars
+  for(const s of stars){
+    ctx.fillStyle='rgba(140,165,255,'+(0.12+0.25*Math.abs(Math.sin(t*1.5+s.p)))+')';
+    ctx.fillText(s.s,s.x*W,s.y*H);
+  }
+  const cos=Math.cos(angle),sin=Math.sin(angle);
+  const cx=W/2, cy=H/2-10;
+  const unit=Math.min(W/ (WW*1.15), H/9);        // px per font cell (x)
+  const unitY=unit*1.9;                            // compensate char aspect
+  const hueBase=(t*28)%360;
+  // sort back-to-front by rotated z so nearer layers overdraw farther ones
+  const rot=new Array(pts.length);
+  for(let i=0;i<pts.length;i++){
+    const p=pts[i];
+    const rx=p.x*cos + p.z*sin;          // Y-axis rotation (the twirl)
+    const rz=-p.x*sin + p.z*cos;
+    rot[i]={p,rx,rz};
+  }
+  rot.sort((a,b)=>a.rz-b.rz);
+  // soft glow pass: same glyphs, faint + larger
+  ctx.globalCompositeOperation='lighter';
+  for(const pass of [0,1]){
+    for(const r of rot){
+      const persp=14/(14+r.rz*0.45);                 // perspective
+      const sx=cx + r.rx*unit*persp;
+      const sy=cy + r.p.y*unitY*persp + Math.sin(t*1.7+r.p.x*0.18)*3;
+      if(sx<-20||sx>W+20||sy<-20||sy>H+20)continue;
+      // facing: front (rz>0 toward viewer after rotation) bright & dense
+      const facing=(r.rz/ (WW*0.55) +1)/2;           // 0..1
+      const bright=Math.min(1,Math.max(.08,facing))*(pass?1:.5);
+      const idx=Math.floor(bright*(RAMP.length-1));
+      const ch=RAMP[idx]; if(ch===' ')continue;
+      const hue=(hueBase + r.p.li*26 + r.rz*1.2 + 360)%360;
+      ctx.fillStyle=pass?`hsla(${hue},100%,${38+bright*38}%,${pass? .95:.16})`
+                        :`hsla(${hue},100%,45%,.14)`;
+      const f=pass?1:1.7;
+      ctx.fillText(ch,sx,sy,CH*f*(0.8+persp*0.35)/1); // size pulse by depth
+      if(pass===1){ /* reflection hint handled by glow pass spread */ }
+    }
+  }
+  ctx.globalCompositeOperation='source-over';
+  // faint floor reflection: a mirrored, dim smear band
+  const gr=ctx.createLinearGradient(0,cy+unitY*3.4,0,H);
+  gr.addColorStop(0,'rgba(90,110,255,0.10)');gr.addColorStop(1,'rgba(90,110,255,0)');
+  ctx.fillStyle=gr;ctx.fillRect(0,cy+unitY*3.4,W,H-cy-unitY*3.4);
+}
+requestAnimationFrame(frame);
+</script></body></html>

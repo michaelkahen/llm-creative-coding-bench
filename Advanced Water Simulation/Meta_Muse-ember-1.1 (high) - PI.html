@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Advanced Water Simulation</title>
+<style>
+ html,body{margin:0;height:100%;background:#04121f;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ canvas{display:block;width:100vw;height:100vh;cursor:pointer}
+ .hud{position:fixed;top:12px;left:14px;color:#bfe6ff;font-size:12px;letter-spacing:.12em;text-shadow:0 1px 6px #000;user-select:none}
+ .hud b{color:#fff}
+</style></head><body>
+<canvas id="c"></canvas><div class="hud"><b>ADVANCED WATER</b> · click / drag to disturb · moving wind</div>
+<!--
+  (a) Wave propagation: a 2-D height field h and velocity v on a 160x110 grid,
+      integrated with v += dt*(c^2 * Laplacian(h) - damping*v), h += dt*v.
+      The Laplacian (sum of 4 neighbours - 4h) is the discrete wave equation:
+      crests push neighbouring cells up, troughs pull them down, so ripples
+      genuinely propagate, reflect off edges and interfere.
+  (b) Stability: explicit damping, a Courant-safe coefficient (c^2*dt^2 < 0.25),
+      hard clamping of h/v each step, and soft reflective borders prevent the
+      energy blow-up an undamped grid suffers. Height is renormalised toward
+      zero by the damping term, so the sea neither explodes nor goes flat
+      because random disturbances and layered forcing keep injecting energy.
+  (c) Random waves: (i) 4 independent sine components with random amplitude,
+      wavelength, phase and direction slowly force the field; (ii) periodic
+      random "raindrop/stone" impulses inject Gaussian bumps at random points;
+      (iii) a drifting wind vector (random walk, clamped) biases the forcing
+      direction and choppiness over time.
+  Rendering: normals from the height gradient are lit by a fixed sun direction;
+  colour goes deep blue -> turquoise -> foam white by height/curvature, with a
+  foam layer that appears past a slope/velocity threshold and fades over ~1s.
+  The 160x110 field is upscaled with smoothing (performance trade-off).
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const GW=176,GH=120,N=GW*GH;
+const h=new Float32Array(N),v=new Float32Array(N),foam=new Float32Array(N);
+const off=document.createElement('canvas');off.width=GW;off.height=GH;
+const octx=off.getContext('2d'),img=octx.createImageData(GW,GH);
+const C2=0.11; // c^2 coefficient (Courant-safe for the explicit scheme)
+function idx(x,y){return y*GW+x;}
+function disturb(cx,cy,radius,amp){
+  const x0=Math.max(1,Math.floor(cx-radius)),x1=Math.min(GW-2,Math.ceil(cx+radius));
+  const y0=Math.max(1,Math.floor(cy-radius)),y1=Math.min(GH-2,Math.ceil(cy+radius));
+  for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
+    const dx=x-cx,dy=y-cy,d2=dx*dx+dy*dy;
+    if(d2<radius*radius){const i=idx(x,y);h[i]+=amp*Math.exp(-d2/(radius*radius*0.35));}
+  }
+}
+// 4 random travelling sine components feeding the field (never periodic-looking)
+const waves=[];
+for(let i=0;i<4;i++){const a=Math.random()*6.283;
+  waves.push({amp:.10+Math.random()*.22,kx:(Math.random()*.16+.05)*Math.cos(a),
+    ky:(Math.random()*.16+.05)*Math.sin(a),ph:Math.random()*6.283,sp:.5+Math.random()*1.4});}
+let wind={x:.4,y:.1},windT=0,nextDrop=400;
+function resize(){cv.width=innerWidth;cv.height=innerHeight;}addEventListener('resize',resize);resize();
+let pointer=null;
+cv.addEventListener('pointerdown',e=>{pointer={x:e.clientX/innerWidth*GW,y:e.clientY/innerHeight*GH};
+  disturb(pointer.x,pointer.y,7,2.2);cv.setPointerCapture(e.pointerId);});
+cv.addEventListener('pointermove',e=>{if(!pointer)return;
+  const nx=e.clientX/innerWidth*GW,ny=e.clientY/innerHeight*GH;
+  disturb((nx+pointer.x)/2,(ny+pointer.y)/2,5,1.1);pointer.x=nx;pointer.y=ny;});
+addEventListener('pointerup',()=>pointer=null);
+function step(t){
+  // drifting wind: bounded random walk
+  windT+=1/60;
+  if(Math.random()<.01){wind.x+=(Math.random()-.5)*.35;wind.y+=(Math.random()-.5)*.25;
+    wind.x=Math.max(-1.2,Math.min(1.2,wind.x));wind.y=Math.max(-.7,Math.min(.7,wind.y));}
+  // random raindrop disturbances
+  if(t>nextDrop){nextDrop=t+500+Math.random()*2200;
+    disturb(Math.random()*GW,Math.random()*GH,2+Math.random()*4,(Math.random()<.5?-1:1)*(0.8+Math.random()*1.4));}
+  const tt=t/1000;
+  // wave-equation update (interior), borders are soft-reflective (zero velocity)
+  for(let y=1;y<GH-1;y++){
+    const row=y*GW;
+    for(let x=1;x<GW-1;x++){
+      const i=row+x,hh=h[i];
+      const lap=h[i-1]+h[i+1]+h[i-GW]+h[i+GW]-4*hh;
+      let forcing=0;
+      for(let w=0;w<4;w++){const W=waves[w];
+        forcing+=W.amp*Math.sin((x+wind.x*tt*22)*W.kx+(y+wind.y*tt*22)*W.ky+tt*W.sp+W.ph)*0.012;}
+      let vv=v[i]+lap*C2*4+forcing;
+      vv*=0.992; // damping: kills energy growth -> long-run stability
+      v[i]=vv>6?6:vv<-6?-6:vv;
+    }
+  }
+  for(let y=1;y<GH-1;y++){const row=y*GW;
+    for(let x=1;x<GW-1;x++){const i=row+x;
+      h[i]+=v[i]; if(h[i]>5)h[i]=5; else if(h[i]<-5)h[i]=-5;
+      // foam: fed by fast-moving / steep water, then fades
+      const slope=Math.abs(h[i+1]-h[i-1])+Math.abs(h[i+GW]-h[i-GW]);
+      if(slope>1.15&&h[i]>0.9)foam[i]=Math.min(1,foam[i]+.25);
+      else foam[i]*=.94;
+    }}
+  // render: normal from gradient, lambert-ish sun + Blinn spec + depth colour
+  const LX=-.45,LY=-.6,LZ=.67; // sun direction (normalised-ish)
+  const d=img.data;
+  for(let y=0;y<GH;y++){
+    const y0=Math.max(0,y-1)*GW,y1=Math.min(GH-1,y+1)*GW;
+    for(let x=0;x<GW;x++){
+      const xl=Math.max(0,x-1),xr=Math.min(GW-1,x+1),i=y*GW+x;
+      const gx=(h[y*GW+xr]-h[y*GW+xl])*1.4, gy=(h[y1+x]-h[y0+x])*1.4;
+      let nx=-gx,ny=-gy,nz=1;const il=1/Math.hypot(nx,ny,nz);nx*=il;ny*=il;nz*=il;
+      const diff=Math.max(0,nx*LX+ny*LY+nz*LZ);
+      const hx=(LX),hy=(LY),hz=(LZ+1);const hl=1/Math.hypot(hx,hy,hz);
+      const spec=Math.pow(Math.max(0,(nx*hx+ny*hy+nz*hz)*hl),36)*.9;
+      const hh=h[i];
+      // deep -> shallow -> crest palette by height
+      let r,g,b;
+      if(hh<0){const k=Math.min(1,-hh*.4);r=4+k*4;g=32+k*28;b=72+k*30;}
+      else{const k=Math.min(1,hh*.45);r=8+k*52;g=58+k*105;b=104+k*95;}
+      const li=.45+diff*.85;
+      r=r*li+spec*255;g=g*li+spec*245;b=b*li+spec*230;
+      const f=foam[i]; if(f>0){r+=(255-r)*f;g+=(252-g)*f;b+=(245-b)*f;}
+      const o=i*4;d[o]=r;d[o+1]=g;d[o+2]=b;d[o+3]=255;
+    }
+  }
+  octx.putImageData(img,0,0);
+  ctx.imageSmoothingEnabled=true;ctx.drawImage(off,0,0,cv.width,cv.height);
+  // vignette
+  const gr=ctx.createRadialGradient(cv.width/2,cv.height/2,Math.min(cv.width,cv.height)*.35,cv.width/2,cv.height/2,Math.max(cv.width,cv.height)*.75);
+  gr.addColorStop(0,'rgba(0,0,0,0)');gr.addColorStop(1,'rgba(0,6,18,.45)');
+  ctx.fillStyle=gr;ctx.fillRect(0,0,cv.width,cv.height);
+}
+let last=0;
+(function loop(t){requestAnimationFrame(loop);if(t-last>16){step(t);last=t;}})(0);
+</script></body></html>

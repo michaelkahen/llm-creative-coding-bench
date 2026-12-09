@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Infinite Terrain — ASCII</title>
+<style>
+ html,body{margin:0;height:100%;background:#04070d;overflow:hidden}
+ canvas{display:block;width:100vw;height:100vh}
+ .hud{position:fixed;top:12px;left:14px;color:#bcd7ff;font:12px ui-monospace,monospace;letter-spacing:.14em;text-shadow:0 1px 6px #000;user-select:none}
+</style></head><body>
+<canvas id="c"></canvas><div class="hud">INFINITE TERRAIN · value-noise fBm · endless flight</div>
+<!--
+  Noise: a from-scratch value-noise function. A integer hash of lattice
+  coordinates (x,y,seed) gives a deterministic pseudo-random value in [0,1);
+  bilinear smoothstep interpolation between lattice corners makes it band-free,
+  and 4 octaves (fractal Brownian motion) add mountains on top of hills.
+  Infinite scroll: the world is never stored. Each cell computes its world
+  coordinate as (cellX*scale + scroll, depth) where depth grows toward the
+  horizon, so the hash field is defined for ALL integers - scrolling is just
+  offsetting the coordinate. There is no tile to repeat and no seam to find.
+  Parallax: a second, independent fBm field (clouds) scrolls 3x faster and is
+  composited over sky cells. A slow day/night cycle shifts the palette.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const COLS=118,ROWS=44,CW=11,CH=19;
+let W,H;function resize(){W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;}addEventListener('resize',resize);resize();
+const RAMP=" .:-=+*#%@";
+// --- deterministic lattice hash -> [0,1) (no Math.random per cell) ---
+function hash(ix,iy,seed){
+  let h=(ix*374761393 + iy*668265263 + seed*1442695041)|0;
+  h=(h^(h>>>13))*1274126177|0;
+  return ((h^(h>>>16))>>>0)/4294967295;
+}
+function smooth(t){return t*t*(3-2*t);}
+function vnoise(x,y,seed){
+  const ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy;
+  const ux=smooth(fx),uy=smooth(fy);
+  const a=hash(ix,iy,seed),b=hash(ix+1,iy,seed),c=hash(ix,iy+1,seed),d=hash(ix+1,iy+1,seed);
+  return a+(b-a)*ux+(c-a)*uy+(a-b-c+d)*ux*uy;
+}
+function fbm(x,y,seed){
+  let s=0,amp=.55,f=1,norm=0;
+  for(let o=0;o<4;o++){s+=amp*vnoise(x*f,y*f,seed+o*17);norm+=amp;amp*=.5;f*=2.03;}
+  return s/norm;
+}
+// quantised palette (by elevation band x day/night phase) to limit fillStyle churn
+function palette(e,day){
+  // returns [r,g,b]
+  const night=1-day;
+  if(e<0.30)return[Math.round(18+20*day),Math.round(52+40*day),Math.round(96+60*day)];      // water
+  if(e<0.40)return[Math.round(150+60*day),Math.round(135+40*day),Math.round(70+30*day)];     // sand
+  if(e<0.58)return[Math.round(30+35*day),Math.round(105+55*day),Math.round(48+30*day)];      // grass/forest
+  if(e<0.76)return[Math.round(105+45*day),Math.round(100+40*day),Math.round(105+35*day)];    // rock
+  return[Math.round(215),Math.round(225+20*day),Math.round(240)];                            // snow
+}
+function shadeKey(r,g,b){return (r<<16)|(g<<8)|b;}
+let scroll=0,cloudScroll=0,last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min(.05,(now-last)/1000);last=now;
+  // throttle glyph rasterisation to ~30fps: plenty for a text grid, big CPU saving
+  if(frame._acc!==undefined){frame._acc+=dt;if(frame._acc<1/30)return;}else frame._acc=0;
+  const stepDt=frame._acc;frame._acc=0;
+  scroll+=stepDt*3.1;cloudScroll+=stepDt*9.3;
+  const day=(Math.sin(now/24000)+1)/2; // 48s day/night cycle
+  ctx.fillStyle=day>.35?'#0a1626':'#03060e';ctx.fillRect(0,0,W,H);
+  ctx.font='bold '+CH+'px ui-monospace,Menlo,Consolas,monospace';
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  const horizon=ROWS*0.34;
+  let lastKey=-1;
+  for(let row=0;row<ROWS;row++){
+    // perspective: world depth grows non-linearly toward the horizon
+    const rel=(row-horizon)/Math.max(1,(ROWS-horizon));
+    const depth=rel<=0? 30+row*0.4 : 1.2+Math.pow(rel,1.7)*26;
+    const scale=0.055*(rel<=0?0.5:1)+ (rel>0? rel*0.09:0);
+    const wy = (rel<=0? scroll*0.12 : depth*0.9); // sky rows drift slowly
+    for(let col=0;col<COLS;col++){
+      const wx=col*scale + scroll*(rel<=0?0.15:1) + (col-COLS/2)*0.002*depth;
+      const wyy = wy + (rel<=0? row*0.11 : depth);
+      let e, ch, colArr;
+      if(row<horizon){
+        // sky: stars at night, cloud fBm layer at ~day
+        const cl=fbm(wx*0.6+cloudScroll*0.08,wyy*0.35,99);
+        if(cl>0.62){ch=cl>0.74?'@':'#';colArr=[235,240,250];}
+        else{
+          const st=hash(col,row,7);
+          if(day<0.45&&st>0.985){ch='*';colArr=[200,215,255];}
+          else{ch=' ';colArr=null;}
+        }
+        // low sun glow band near horizon during day
+        if(!colArr&&day>.5&&row>horizon-4){ch='.';colArr=[120,150,190];}
+      }else{
+        e=fbm(wx,wyy,13);
+        // ridge sharpening + slope shading from a neighbour sample
+        const e2=fbm(wx+0.18,wyy,13);
+        e=Math.pow(e,1.25);
+        const dens=Math.max(0,Math.min(1,e*1.55));
+        let ri=Math.floor(dens*(RAMP.length-1));
+        // water gets '.' '~' feel, land gets the density ramp
+        if(e<0.30)ch=(hash(col*3+Math.floor(scroll*2),row,5)>0.7?'~':'.');
+        else ch=RAMP[Math.max(2,ri)];
+        colArr=palette(e,day);
+        // cheap directional light from slope
+        const li=e2>e?0.82:1.08;
+        colArr=[colArr[0]*li|0,colArr[1]*li|0,colArr[2]*li|0];
+      }
+      if(!colArr||ch===' ')continue;
+      const x=(col+0.5)*(W/COLS), y=(row+0.5)*(H/ROWS);
+      const key=shadeKey(colArr[0]&255,colArr[1]&255,colArr[2]&255);
+      if(key!==lastKey){lastKey=key;ctx.fillStyle=`rgb(${colArr[0]&255},${colArr[1]&255},${colArr[2]&255})`;}
+      ctx.fillText(ch,x,y);
+    }
+  }
+}
+requestAnimationFrame(frame);
+</script></body></html>

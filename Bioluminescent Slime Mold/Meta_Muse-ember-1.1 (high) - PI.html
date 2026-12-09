@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bioluminescent Slime Mold</title>
+<style>
+ html,body{margin:0;height:100%;background:#020604;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ canvas{display:block;width:100vw;height:100vh}
+ .hud{position:fixed;top:12px;left:14px;color:#aef2c8;font-size:12px;letter-spacing:.1em;user-select:none;text-shadow:0 1px 6px #000}
+ .bar{position:fixed;left:14px;bottom:14px;display:flex;gap:8px;user-select:none}
+ button{background:#06231acc;color:#b9ffd6;border:1px solid #2b7a4b;border-radius:8px;padding:7px 12px;font:12px ui-monospace,monospace;cursor:pointer}
+ button.on{background:#0e4d2a;color:#fff;border-color:#7dffb0}
+ .hint{color:#7fb89a;font-size:11px;align-self:center;text-shadow:0 1px 4px #000}
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="hud" id="hud">agents — · nutrients —</div>
+<div class="bar">
+ <button id="bNut" class="on">◉ Nutrient (click)</button>
+ <button id="bBar">▦ Barrier (drag)</button>
+ <button id="bEra">✕ Remove (click nutrient)</button>
+ <button id="bAdd">+200 agents</button><button id="bReset">Reset</button>
+ <span class="hint">click adds food — the colony must find &amp; link it itself</span>
+</div>
+<!--
+  (a) Steering: each agent samples the shared trail field at three forward
+      sensors (forward-left / forward / forward-right, ~9 cells ahead). It
+      turns toward the strongest reading (with a small random jitter), moves
+      one step, and deposits trail at its new cell. Reinforced routes therefore
+      attract more agents -> positive feedback forms veins and loops.
+  (b) Diffusion/decay: each frame the trail grid is blurred with its orthogonal
+      neighbours (local diffusion; blocked cells do not pass trail) and scaled
+      by 0.982 (decay). Fresh, heavily-used paths stay bright; abandoned routes
+      fade, so the network continually reorganises around nutrients, which
+      deposit a constant attractant into the field near them.
+  (c) Performance trade-offs: 6,000 agents in flat typed arrays (no objects in
+      the hot loop), a 256x170 trail grid upscaled with smoothing, and two
+      ping-pong Float32 buffers. Fewer, larger field cells keep 60fps while
+      still resolving branching veins after upscaling.
+  Barriers live in a Uint8 grid: sensors sampling a barrier read 0, agents
+  refuse to move into one, diffusion treats it as a wall, and nutrients can
+  never be placed inside one.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const GW=256,GH=170,N=GW*GH, AGENTS_MAX=9000;
+let trail=new Float32Array(N), trail2=new Float32Array(N);
+let blocked=new Uint8Array(N);
+const off=document.createElement('canvas');off.width=GW;off.height=GH;
+const octx=off.getContext('2d'),img=octx.createImageData(GW,GH);
+// agents in flat typed arrays: x,y,angle (structure-of-arrays, no per-agent objects)
+let NA=6000;
+const ax=new Float32Array(AGENTS_MAX),ay=new Float32Array(AGENTS_MAX),aa=new Float32Array(AGENTS_MAX);
+const nutrients=[]; // {x,y} in field coords, few entries only
+let mode='nutrient', W=0,H=0;
+function resize(){W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;}
+addEventListener('resize',resize);resize();
+function seed(){
+  NA=6000;trail.fill(0);trail2.fill(0);blocked.fill(0);nutrients.length=0;
+  for(let i=0;i<NA;i++){ax[i]=GW/2+(Math.random()-.5)*30;ay[i]=GH/2+(Math.random()-.5)*30;aa[i]=Math.random()*6.283;}
+  // initial nutrients scattered so a network forms on load
+  const P=[[.18,.25],[.82,.2],[.75,.78],[.22,.8],[.5,.5]];
+  for(const p of P)addNutrient(p[0]*GW,p[1]*GH);
+}
+function addNutrient(x,y){
+  const xi=x|0,yi=y|0; if(xi<3||yi<3||xi>GW-4||yi>GH-4)return;
+  if(blocked[yi*GW+xi])return;
+  nutrients.push({x,y});
+}
+function sense(x,y,ang){
+  const sx=x+Math.cos(ang)*9, sy=y+Math.sin(ang)*9;
+  const xi=sx|0, yi=sy|0;
+  if(xi<1||yi<1||xi>=GW-1||yi>=GH-1)return 0;
+  const i=yi*GW+xi;
+  if(blocked[i])return 0;
+  return trail[i];
+}
+function stepAgents(){
+  for(let i=0;i<NA;i++){
+    let x=ax[i],y=ay[i],a=aa[i];
+    const sl=sense(x,y,a-0.55), sf=sense(x,y,a), sr=sense(x,y,a+0.55);
+    // turn toward strongest sensor (+ jitter for exploration)
+    if(sf>sl&&sf>sr){/* straight */}
+    else if(sl>sr)a-=0.45; else if(sr>sl)a+=0.45;
+    a+=(Math.random()-.5)*0.22;
+    const nx=x+Math.cos(a), ny=y+Math.sin(a);
+    const xi=nx|0, yi=ny|0;
+    if(xi<1||yi<1||xi>=GW-1||yi>=GH-1||blocked[yi*GW+xi]){a+=2.4+Math.random();ax[i]=x;ay[i]=y;aa[i]=a;continue;}
+    ax[i]=nx;ay[i]=ny;aa[i]=a;
+    const ci=yi*GW+xi;
+    trail[ci]=Math.min(6,trail[ci]+0.55); // deposit
+    trail[yi*GW+(xi+1)]+=0.12;
+  }
+}
+function diffuse(){
+  const DECAY=0.984;
+  for(let y=1;y<GH-1;y++){
+    const row=y*GW;
+    for(let x=1;x<GW-1;x++){
+      const i=row+x;
+      if(blocked[i]){trail2[i]=0;continue;}
+      let s=trail[i]*4;
+      if(!blocked[i-1])s+=trail[i-1];
+      if(!blocked[i+1])s+=trail[i+1];
+      if(!blocked[i-GW])s+=trail[i-GW];
+      if(!blocked[i+GW])s+=trail[i+GW];
+      trail2[i]=Math.min(6,s*0.25*DECAY);
+    }
+  }
+  const t=trail;trail=trail2;trail2=t;
+}
+function feedNutrients(){
+  for(const n of nutrients){
+    const cx=n.x|0,cy=n.y|0;
+    for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++){
+      const x=cx+dx,y=cy+dy;if(x<1||y<1||x>=GW-1||y>=GH-1)continue;
+      const i=y*GW+x;if(blocked[i])continue;
+      const d=Math.hypot(dx,dy);
+      trail[i]=Math.min(6,trail[i]+Math.max(0,1-d/3.5)*1.4);
+    }
+  }
+}
+function render(){
+  const d=img.data;
+  for(let i=0;i<N;i++){
+    const o=i*4;
+    if(blocked[i]){d[o]=38;d[o+1]=14;d[o+2]=52;d[o+3]=255;continue;}
+    const v=trail[i];
+    if(v<0.02){d[o]=2;d[o+1]=8;d[o+2]=5;d[o+3]=255;continue;}
+    const k=Math.min(1,v/2.6);
+    // dark forest -> green -> cyan -> violet-white by density
+    d[o]=Math.min(255, 10+k*k*180);
+    d[o+1]=Math.min(255, 30+k*225);
+    d[o+2]=Math.min(255, 18+k*k*235);
+    d[o+3]=255;
+  }
+  octx.putImageData(img,0,0);
+  ctx.imageSmoothingEnabled=true;ctx.globalCompositeOperation='source-over';
+  ctx.drawImage(off,0,0,W,H);
+  const sx=W/GW, sy=H/GH;
+  // glow pass of the field
+  ctx.globalCompositeOperation='lighter';ctx.globalAlpha=.35;
+  ctx.drawImage(off,0,0,W,H);ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
+  // barrier hatch tint
+  ctx.fillStyle='rgba(190,90,255,.18)';
+  for(let y=0;y<GH;y++)for(let x=0;x<GW;x++)if(blocked[y*GW+x]){
+    if(x%3===0&&y%3===0)ctx.fillRect(x*sx,y*sy,sx*3,sy*3);}
+  // nutrients: gold cores with pulsing halo
+  const t=performance.now()/1000;
+  for(const n of nutrients){
+    const X=n.x*sx,Y=n.y*sy,R=5+1.6*Math.sin(t*3+n.x);
+    const g=ctx.createRadialGradient(X,Y,0,X,Y,R*3.2);
+    g.addColorStop(0,'rgba(255,215,110,.9)');g.addColorStop(.35,'rgba(255,180,60,.35)');g.addColorStop(1,'rgba(255,180,60,0)');
+    ctx.fillStyle=g;ctx.beginPath();ctx.arc(X,Y,R*3.2,0,6.283);ctx.fill();
+    ctx.fillStyle='#ffe9a8';ctx.beginPath();ctx.arc(X,Y,R*.55,0,6.283);ctx.fill();
+  }
+  // a sparse subset of agents as moving sparks
+  ctx.fillStyle='rgba(170,255,215,.8)';
+  for(let i=0;i<NA;i+=7){ctx.fillRect(ax[i]*sx,ay[i]*sy,1.6,1.6);}
+}
+const hud=document.getElementById('hud');
+let frames=0,lastHud=performance.now();
+function frame(){
+  requestAnimationFrame(frame);
+  stepAgents();diffuse();feedNutrients();render();
+  if(performance.now()-lastHud>250){lastHud=performance.now();
+    hud.textContent='agents '+NA+' · nutrients '+nutrients.length+' · mode '+mode+' · 6000-agent colony';}
+}
+// --- interaction ---
+function setMode(m){mode=m;
+  document.getElementById('bNut').classList.toggle('on',m==='nutrient');
+  document.getElementById('bBar').classList.toggle('on',m==='barrier');
+  document.getElementById('bEra').classList.toggle('on',m==='erase');}
+document.getElementById('bNut').onclick=()=>setMode('nutrient');
+document.getElementById('bBar').onclick=()=>setMode('barrier');
+document.getElementById('bEra').onclick=()=>setMode('erase');
+document.getElementById('bAdd').onclick=()=>{NA=Math.min(AGENTS_MAX,NA+200);};
+document.getElementById('bReset').onclick=seed;
+let dragging=false;
+function toField(e){return {x:e.clientX/W*GW,y:e.clientY/H*GH};}
+cv.addEventListener('pointerdown',e=>{dragging=true;apply(e);});
+cv.addEventListener('pointermove',e=>{if(dragging&&(mode==='barrier'||mode==='nutrient'))apply(e);});
+addEventListener('pointerup',()=>dragging=false);
+function apply(e){
+  const p=toField(e);
+  if(mode==='nutrient'){ if(!dragging||Math.random()<.06)addNutrient(p.x,p.y); }
+  else if(mode==='barrier'){
+    const r=4;
+    for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){
+      const x=(p.x+dx)|0,y=(p.y+dy)|0;
+      if(x>0&&y>0&&x<GW-1&&y<GH-1&&dx*dx+dy*dy<=r*r)blocked[y*GW+x]=1;
+    }
+  } else if(mode==='erase'){
+    for(let i=nutrients.length-1;i>=0;i--){
+      if(Math.hypot(nutrients[i].x-p.x,nutrients[i].y-p.y)<7)nutrients.splice(i,1);
+    }
+    // also clear barrier paint while erasing (drag)
+    if(dragging){const r=4;
+      for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){
+        const x=(p.x+dx)|0,y=(p.y+dy)|0;
+        if(x>0&&y>0&&x<GW-1&&y<GH-1)blocked[y*GW+x]=0;}}
+    else {const x=p.x|0,y=p.y|0;if(x>0&&y>0&&x<GW-1&&y<GH-1){const r=5;
+      for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){const X=x+dx,Y=y+dy;
+        if(X>0&&Y>0&&X<GW-1&&Y<GH-1)blocked[Y*GW+X]=0;}}}
+  }
+}
+seed();requestAnimationFrame(frame);
+</script></body></html>

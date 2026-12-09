@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tearable Cloth</title>
+<style>
+ html,body{margin:0;height:100%;background:radial-gradient(1200px 800px at 50% 30%,#1b2233,#07090f 70%);overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ canvas{display:block;width:100vw;height:100vh;cursor:grab}
+ .bar{position:fixed;left:14px;bottom:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;user-select:none;color:#cfe0f5;font-size:11px}
+ button{background:#14202fcc;color:#dbe9fb;border:1px solid #3d5a80;border-radius:8px;padding:7px 12px;font:12px ui-monospace,monospace;cursor:pointer}
+ button.on{background:#2b4a73;color:#fff;border-color:#8fc0ff}
+ input[type=range]{width:110px;accent-color:#8fc0ff}
+ .hud{position:fixed;top:12px;left:14px;color:#dbe9fb;font-size:12px;line-height:1.55;letter-spacing:.06em;text-shadow:0 1px 6px #000;user-select:none;white-space:pre}
+ .hint{color:#8ea6c8;text-shadow:0 1px 4px #000}
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="hud" id="hud"></div>
+<div class="bar">
+ <button id="bGrab" class="on">✋ Grab (drag cloth)</button>
+ <button id="bCut">✂ Cut (drag to tear)</button>
+ <button id="bReset">Reset cloth</button>
+ <label>wind <input id="rngWind" type="range" min="0" max="260" value="90"></label>
+ <span class="hint">drag the glowing ball too · stretch a grabbed edge hard and it rips</span>
+</div>
+<!--
+  (a) Integration: Verlet / position-based dynamics. Each point stores current
+      and previous positions; velocity is implicit (pos-prev). Per fixed step:
+      v=(pos-prev)*damping + gravity*dt^2 + wind, prev=pos, pos+=v. No forces
+      are accumulated as accelerations on velocity vectors, which keeps the
+      cloth stable at a capped timestep even after tab switches.
+  (b) Constraints & collisions: structural (right/down neighbours), shear
+      (diagonals) and gentle bending (skip-one) links are relaxed ITERATIVELY
+      (3 passes/frame): each live link moves its endpoints toward the rest
+      length, split by inverse mass (pinned points have infinite mass). The
+      ball is a circle collider: any point inside is pushed radially out to
+      the surface and its previous position is adjusted so it gains no phantom
+      velocity. Pinned points along the top edge are reset every pass.
+  (c) Tearing: Cut mode (or dragging past a strain threshold) kills links near
+      the pointer / overstretched links. Rendering draws a triangle only if
+      all three of its edges are alive, so cuts open real holes with frayed
+      edges, and the solver simply skips dead links - the simulation and the
+      picture are the same mesh.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W,H;function resize(){W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;buildCloth();}
+addEventListener('resize',resize);
+const COLS=38,ROWS=27,N=COLS*ROWS;
+let px,py,ox,oy,pinned;
+let cons=[]; // {a,b,rest,alive,kind}
+let mode='grab';
+const ball={x:.5,y:.62,r:52,vx:0,vy:0,drag:false,dx:0,dy:0};
+let grab=null;
+const el=id=>document.getElementById(id);
+function buildCloth(){
+  px=new Float32Array(N);py=new Float32Array(N);ox=new Float32Array(N);oy=new Float32Array(N);
+  pinned=new Uint8Array(N);cons.length=0;
+  const cw=Math.min(W*.62,760)/(COLS-1), ch=cw; // square-ish cells
+  const x0=(W-(COLS-1)*cw)/2, y0=Math.max(52,H*.10);
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const i=y*COLS+x;px[i]=ox[i]=x0+x*cw;py[i]=oy[i]=y0+y*ch;
+  }
+  // pin several points along the top edge (every 4th + corners), leaving slack between
+  for(let x=0;x<COLS;x+=4)pinned[x]=1;
+  pinned[COLS-1]=1;
+  function link(a,b,kind){
+    const dx=px[a]-px[b],dy=py[a]-py[b];
+    cons.push({a:a,b:b,rest:Math.hypot(dx,dy),alive:1,kind:kind});
+  }
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const i=y*COLS+x;
+    if(x<COLS-1)link(i,i+1,'s');
+    if(y<ROWS-1)link(i,i+COLS,'s');
+    if(x<COLS-1&&y<ROWS-1){link(i,i+COLS+1,'d');link(i+1,i+COLS,'d');} // shear
+    if(x<COLS-2)link(i,i+2,'b');
+    if(y<ROWS-2)link(i,i+2*COLS,'b');
+  }
+  ball.x=W*.5;ball.y=H*.66;ball.r=Math.min(58,W*.06);
+}
+function windAt(x,y,t){
+  // coherent gusts: sum of travelling sines over space+time (not per-point noise)
+  const base=parseFloat(el('rngWind').value)||0;
+  const gust=Math.sin(t*.9+x*.004)+Math.sin(t*.53+y*.006+x*.002)+Math.sin(t*1.7+x*.01);
+  const g=gust/3; // -1..1
+  const depth=(y/H); // wind bites lower, hanging cloth more
+  return{
+    x:base*g*(0.35+depth*.9),
+    y:base*0.16*Math.sin(t*1.3+x*.006+y*.004)
+  };
+}
+const ITER=4;
+function step(dt,t){
+  const GRAV=980*dt*dt, damp=.985;
+  for(let i=0;i<N;i++){
+    if(pinned[i])continue;
+    const w=windAt(px[i],py[i],t);
+    const nx=px[i]+(px[i]-ox[i])*damp + w.x*dt*dt*2.2;
+    const ny=py[i]+(py[i]-oy[i])*damp + GRAV + w.y*dt*dt*2.2;
+    ox[i]=px[i];oy[i]=py[i];px[i]=nx;py[i]=ny;
+  }
+  // grabbed point follows the pointer strongly (before constraint passes)
+  if(grab){
+    const i=grab.idx;
+    px[i]+= (grab.x-px[i])*.85; py[i]+= (grab.y-py[i])*.85;
+  }
+  for(let it=0;it<ITER;it++){
+    for(let ci=0;ci<cons.length;ci++){
+      const c=cons[ci];if(!c.alive)continue;
+      const a=c.a,b=c.b;
+      let dx=px[b]-px[a],dy=py[b]-py[a];
+      const d=Math.hypot(dx,dy)||1e-6;
+      const diff=(d-c.rest)/d;
+      const wa=pinned[a]?0:1, wb=pinned[b]?0:1, ws=wa+wb;
+      if(!ws)continue;
+      const stiff=c.kind==='b'?0.25:(c.kind==='d'?0.7:0.92);
+      const fa=stiff*diff*(wa/ws), fb=stiff*diff*(wb/ws);
+      px[a]+=dx*fa;py[a]+=dy*fa;
+      px[b]-=dx*fb;py[b]-=dy*fb;
+      // strain tearing: only breaks under extreme stretch (grabbing hard), tuned
+      // so ordinary gravity+wind stay well below this threshold
+      if(it===ITER-1&&c.kind==='s'&&d>c.rest*2.35){
+        c.alive=0;
+      }
+    }
+    // ball collision: push points out, kill inward phantom velocity
+    for(let i=0;i<N;i++){
+      if(pinned[i])continue;
+      const dx=px[i]-ball.x,dy=py[i]-ball.y,d2=dx*dx+dy*dy,rr=ball.r;
+      if(d2<rr*rr&&d2>0.01){
+        const d=Math.sqrt(d2),nx=dx/d,ny=dy/d;
+        px[i]=ball.x+nx*rr;py[i]=ball.y+ny*rr;
+        // remove the radial component stored implicitly in (pos-prev)
+        const vx=px[i]-ox[i],vy=py[i]-oy[i],vr=vx*nx+vy*ny;
+        if(vr<0){ox[i]+=nx*vr;oy[i]+=ny*vr;}
+      }
+    }
+    // re-pin top edge exactly
+    for(let i=0;i<N;i++)if(pinned[i]){ox[i]=px[i];oy[i]=py[i];}
+  }
+  if(grab){const i=grab.idx;ox[i]=px[i]-(grab.x-grab.px);oy[i]=py[i]-(grab.y-grab.py);grab.px=grab.x;grab.py=grab.y;}
+}
+function triShade(a,b,c){
+  // fake normal from the triangle's current shape: use cross z of edges vs rest height
+  const ux=px[b]-px[a],uy=py[b]-py[a],vx=px[c]-px[a],vy=py[c]-py[a];
+  const nz=ux*vy-uy*vx;
+  return nz; // signed area *2; folds flip/shrink it -> light/dark
+}
+function draw(t){
+  ctx.clearRect(0,0,W,H);
+  // backdrop: soft lamp glow + ground shadow blobs under cloth/ball
+  const g=ctx.createRadialGradient(W*.5,H*.18,40,W*.5,H*.3,Math.max(W,H)*.65);
+  g.addColorStop(0,'rgba(90,130,200,.20)');g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(0,0,0,.35)';
+  ctx.beginPath();ctx.ellipse(W*.5,H*.93,W*.3,16,0,0,6.283);ctx.fill();
+  // build a quick alive-edge lookup via constraint index map for triangle culling:
+  // index constraints structurally: horiz[i], vert[i], diagDown[i]
+  // (rebuilt lazily each frame from cons list - cons count is ~4k, fine)
+  // Simpler & robust: draw each quad's two triangles if their 3 edges alive.
+  // We precompute maps once per draw into reused objects keyed by a*N+b via Set of encoded pairs.
+  const alive=new Set();
+  for(const c of cons)if(c.alive)alive.add(c.a<c.b?c.a*N+c.b:c.b*N+c.a);
+  const has=(a,b)=>alive.has(a<b?a*N+b:b*N+a);
+  const wind=parseFloat(el('rngWind').value)||0;
+  for(let y=0;y<ROWS-1;y++)for(let x=0;x<COLS-1;x++){
+    const a=y*COLS+x,b=a+1,c=a+COLS,d=c+1;
+    const tris=[[a,b,c],[b,d,c]];
+    const edges=[[[a,b],[b,c],[a,c]],[[b,d],[d,c],[b,c]]];
+    for(let ti=0;ti<2;ti++){
+      const tr=tris[ti],ed=edges[ti];
+      if(!(has(ed[0][0],ed[0][1])&&has(ed[1][0],ed[1][1])&&has(ed[2][0],ed[2][1])))continue;
+      const nz=triShade(tr[0],tr[1],tr[2]);
+      const cx=(px[tr[0]]+px[tr[1]]+px[tr[2]])/3;
+      const light=Math.max(-1,Math.min(1,nz/900));
+      // palette: teal -> magenta by horizontal position, lit by fold normal
+      const hu=200-(cx/W)*160;
+      const li=34+light*32+(wind>140?4:0);
+      ctx.fillStyle=`hsl(${hu},72%,${Math.max(10,Math.min(78,li))}%)`;
+      ctx.beginPath();
+      ctx.moveTo(px[tr[0]],py[tr[0]]);ctx.lineTo(px[tr[1]],py[tr[1]]);ctx.lineTo(px[tr[2]],py[tr[2]]);
+      ctx.closePath();ctx.fill();
+    }
+  }
+  // thread highlights: live structural edges faintly
+  ctx.strokeStyle='rgba(255,255,255,.10)';ctx.lineWidth=1;ctx.beginPath();
+  for(const c of cons){
+    if(!c.alive||c.kind!=='s')continue;
+    ctx.moveTo(px[c.a],py[c.a]);ctx.lineTo(px[c.b],py[c.b]);
+  }
+  ctx.stroke();
+  // torn edge glow: endpoints of dead constraints that still touch live mesh
+  ctx.fillStyle='rgba(255,210,160,.9)';
+  for(const c of cons){
+    if(c.alive)continue;
+    ctx.fillRect(px[c.a]-1.4,py[c.a]-1.4,2.8,2.8);
+  }
+  // ball with highlight + hint ring
+  const bg=ctx.createRadialGradient(ball.x-ball.r*.35,ball.y-ball.r*.35,ball.r*.1,ball.x,ball.y,ball.r);
+  bg.addColorStop(0,'#ffe9b8');bg.addColorStop(.5,'#e0a83e');bg.addColorStop(1,'#8a5c16');
+  ctx.fillStyle=bg;ctx.beginPath();ctx.arc(ball.x,ball.y,ball.r,0,6.283);ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=1.5;ctx.stroke();
+  ctx.fillStyle='rgba(255,255,255,.75)';ctx.font='10px ui-monospace,monospace';ctx.textAlign='center';
+  ctx.fillText('BALL — drag me',ball.x,ball.y+ball.r+15);
+  // pinned hooks on the top bar
+  ctx.strokeStyle='rgba(210,225,245,.7)';ctx.lineWidth=3;
+  ctx.beginPath();
+  for(let x=0;x<COLS;x++)if(pinned[x]){ctx.moveTo(px[x]-5,py[x]-7);ctx.lineTo(px[x]+5,py[x]-7);}
+  ctx.stroke();
+  const aliveCount=cons.reduce((s,c)=>s+(c.alive?1:0),0);
+  el('hud').textContent=
+`TEARABLE CLOTH · ${mode==='grab'?'grab: drag the cloth (hard pulls rip it)':'cut: drag to slice links open'}
+links alive ${aliveCount} / ${cons.length} · drag the brass ball to drape the cloth over it`;
+}
+function cutAt(x,y,r){
+  let killed=0;
+  for(const c of cons){
+    if(!c.alive)continue;
+    const mx=(px[c.a]+px[c.b])/2,my=(py[c.a]+py[c.b])/2;
+    if(Math.hypot(mx-x,my-y)<r){c.alive=0;killed++;}
+  }
+  return killed;
+}
+function nearestPoint(x,y,maxD){
+  let best=-1,bd=maxD*maxD;
+  for(let i=0;i<N;i++){
+    if(pinned[i])continue;
+    const dx=px[i]-x,dy=py[i]-y,d2=dx*dx+dy*dy;
+    if(d2<bd){bd=d2;best=i;}
+  }
+  return best;
+}
+let dragBall=false,dragging=false,lastPX=0,lastPY=0;
+cv.addEventListener('pointerdown',e=>{
+  const x=e.clientX,y=e.clientY;
+  if(Math.hypot(x-ball.x,y-ball.y)<ball.r+8){dragBall=true;ball.dx=x-ball.x;ball.dy=y-ball.y;cv.style.cursor='grabbing';return;}
+  dragging=true;lastPX=x;lastPY=y;
+  if(mode==='cut'){cutAt(x,y,26);}
+  else{
+    const idx=nearestPoint(x,y,60);
+    if(idx>=0)grab={idx:idx,x:x,y:y,px:x,py:y,gx:px[idx],gy:py[idx]};
+  }
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove',e=>{
+  const x=e.clientX,y=e.clientY;
+  if(dragBall){ball.x=x-ball.dx;ball.y=y-ball.dy;return;}
+  if(!dragging)return;
+  if(mode==='cut'){
+    // cut along the swept segment so fast strokes don't skip
+    const steps=Math.ceil(Math.hypot(x-lastPX,y-lastPY)/8)||1;
+    for(let s=1;s<=steps;s++)cutAt(lastPX+(x-lastPX)*s/steps,lastPY+(y-lastPY)*s/steps,24);
+  }else if(grab){
+    grab.x=grab.gx+(x-(grab._sx!==undefined?grab._sx:x)); // replaced below by direct follow
+    grab.x=x;grab.y=y;
+  }
+  lastPX=x;lastPY=y;
+});
+addEventListener('pointerup',()=>{dragging=false;dragBall=false;grab=null;cv.style.cursor='grab';});
+function setMode(m){mode=m;
+  el('bGrab').classList.toggle('on',m==='grab');
+  el('bCut').classList.toggle('on',m==='cut');
+  cv.style.cursor=m==='cut'?'crosshair':'grab';}
+el('bGrab').onclick=()=>setMode('grab');
+el('bCut').onclick=()=>setMode('cut');
+el('bReset').onclick=()=>buildCloth();
+resize();
+let last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=(now-last)/1000;last=now;
+  dt=Math.min(dt,1/30); // capped: Verlet stays stable after tab switches
+  const t=now/1000;
+  // ball idle drift (small figure path) unless dragged
+  if(!dragBall){
+    ball.x+=Math.sin(t*.7)*.35; ball.y+=Math.cos(t*.53)*.25;
+    ball.x=Math.max(ball.r+6,Math.min(W-ball.r-6,ball.x));
+    ball.y=Math.max(ball.r+6,Math.min(H-ball.r-6,ball.y));
+  }
+  // two substeps for a stiffer, calmer cloth
+  step(dt/2,t);step(dt/2,t+.008);
+  draw(t);
+}
+requestAnimationFrame(frame);
+</script></body></html>

@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Digital Ecosystem</title>
+<style>
+ html,body{margin:0;height:100%;background:#071018;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+ canvas{display:block;width:100vw;height:100vh}
+ .hud{position:fixed;top:12px;left:14px;color:#cfefff;font-size:12px;line-height:1.5;letter-spacing:.06em;text-shadow:0 1px 6px #000;user-select:none;white-space:pre}
+</style></head><body>
+<canvas id="c"></canvas><div class="hud" id="hud"></div>
+<!--
+  Steering (Reynolds): each creature computes desiredVelocity toward its goal,
+  steeringForce = desired - velocity, clamped to maxForce, then added to its
+  velocity. Goals, in priority order: flee larger creatures, seek nearest food
+  within sense radius, wander (smooth random heading drift) otherwise, plus a
+  separation force from close neighbours and soft wall avoidance.
+  Genome: {speed, sense, size, hue} inherited from the parent with Gaussian
+  mutation on reproduction, so fast / far-sensing / large lineages evolve.
+  Population balance: energy drains with speed*size and rises by eating.
+  Food spawns at a fixed rate (capped), reproduction costs half the parent's
+  energy past a threshold, death at 0, and a size-based predation rule (a
+  creature gains energy by eating a sufficiently smaller one) keeps numbers
+  in a boom/bust equilibrium instead of exploding or collapsing. If the
+  population hits 0 it auto-reseeds with a small founding generation.
+-->
+<script>
+"use strict";
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+let W,H;function resize(){W=innerWidth;H=innerHeight;cv.width=W;cv.height=H;}addEventListener('resize',resize);resize();
+const hud=document.getElementById('hud');
+let creatures=[],foods=[],generation=1,totalBirths=0;
+const MOUSE={x:-999,y:-999};addEventListener('pointermove',e=>{MOUSE.x=e.clientX;MOUSE.y=e.clientY;});
+function clamp(v,a,b){return v<a?a:v>b?b:v;}
+function mutate(v,amt,min,max){return clamp(v+(Math.random()*2-1)*amt,min,max);}
+function makeGenome(parent){
+  if(!parent)return{speed:60+Math.random()*50,sense:70+Math.random()*80,size:4+Math.random()*5,hue:Math.random()*360};
+  return{
+    speed:mutate(parent.speed,9,30,150),
+    sense:mutate(parent.sense,14,35,220),
+    size:mutate(parent.size,.9,2.5,11),
+    hue:(parent.hue+mutate(0,16,-20,20)+360)%360
+  };
+}
+function spawn(x,y,g,energy){
+  creatures.push({x:x,y:y,vx:(Math.random()-.5)*40,vy:(Math.random()-.5)*40,
+    g:g,energy:energy,generation:generation,wander:Math.random()*6.28});
+  totalBirths++;
+}
+function seedPop(){creatures=[];generation=1;
+  for(let i=0;i<55;i++)spawn(Math.random()*W,Math.random()*H,makeGenome(null),60+Math.random()*40);}
+function steer(c,tx,ty,maxSpeed,priority){
+  // desired velocity toward (tx,ty), force = desired - velocity, capped
+  let dx=tx-c.x,dy=ty-c.y;const d=Math.hypot(dx,dy)||1;
+  const sp=maxSpeed*(d<40? d/40 : 1);
+  const dvx=dx/d*sp-c.vx, dvy=dy/d*sp-c.vy;
+  const f=Math.hypot(dvx,dvy),maxF=priority;
+  if(f>maxF){c.vx+=dvx/f*maxF;c.vy+=dvy/f*maxF;}else{c.vx+=dvx;c.vy+=dvy;}
+}
+function flee(c,tx,ty,strength){
+  let dx=c.x-tx,dy=c.y-ty;const d=Math.hypot(dx,dy)||1;
+  const f=strength*(1-d/180);
+  if(f>0){c.vx+=dx/d*f;c.vy+=dy/d*f;}
+}
+// food: maintain a standing crop; spawn rate tuned against consumption so the
+// population settles instead of exploding (regeneration slows when crowded)
+function maintainFood(){
+  const cap=42+Math.floor(creatures.length*0.55);
+  if(foods.length<cap&&Math.random()<0.6)
+    foods.push({x:10+Math.random()*(W-20),y:10+Math.random()*(H-20),r:2+Math.random()*1.8});
+}
+function step(dt){
+  maintainFood();
+  // --- steering pass ---
+  for(const c of creatures){
+    const g=c.g,maxForce=95;
+    // flee larger predators
+    for(const o of creatures){
+      if(o===c)continue;
+      const dx=o.x-c.x,dy=o.y-c.y,d2=dx*dx+dy*dy;
+      if(d2<32400&&o.g.size>c.g.size*1.35)flee(c,o.x,o.y,420);
+    }
+    // seek nearest food within sense radius
+    let best=null,bd=g.sense*g.sense;
+    for(const f of foods){const dx=f.x-c.x,dy=f.y-c.y,d2=dx*dx+dy*dy;if(d2<bd){bd=d2;best=f;}}
+    if(best)steer(c,best.x,best.y,g.speed,140);
+    else{
+      // wander: smooth heading noise
+      c.wander+=(Math.random()-.5)*2.4*dt*8;
+      steer(c,c.x+Math.cos(c.wander)*80,c.y+Math.sin(c.wander)*80,g.speed*.55,60);
+    }
+    // flee the cursor slightly (keeps the demo readable when poking)
+    const mdx=c.x-MOUSE.x,mdy=c.y-MOUSE.y,md=Math.hypot(mdx,mdy);
+    if(md<70&&md>0.01){c.vx+=mdx/md*300*dt*8;c.vy+=mdy/md*300*dt*8;}
+    // wall avoidance + hard clamp
+    if(c.x<50)steer(c,140,c.y,g.speed,120); if(c.x>W-50)steer(c,W-140,c.y,g.speed,120);
+    if(c.y<50)steer(c,c.x,140,g.speed,120); if(c.y>H-50)steer(c,c.x,H-140,g.speed,120);
+    // integrate with speed cap from genome
+    const sp=Math.hypot(c.vx,c.vy);
+    if(sp>g.speed){c.vx*=g.speed/sp;c.vy*=g.speed/sp;}
+    c.x+=c.vx*dt;c.y+=c.vy*dt;
+    c.x=clamp(c.x,4,W-4);c.y=clamp(c.y,4,H-4);
+    // metabolism: cost grows with speed and size
+    c.energy-=dt*(0.55+sp*0.035+g.size*0.16);
+  }
+  // --- eating / predation / reproduction / death ---
+  for(let i=creatures.length-1;i>=0;i--){
+    const c=creatures[i];
+    let dead=c.energy<=0;
+    // eat food
+    for(let j=foods.length-1;j>=0;j--){
+      const f=foods[j],dx=f.x-c.x,dy=f.y-c.y;
+      if(dx*dx+dy*dy<(c.g.size+f.r)*(c.g.size+f.r)){
+        c.energy+=16;foods.splice(j,1);
+      }
+    }
+    // predation: much larger creature eats a smaller one on contact
+    if(!dead){
+      for(const o of creatures){
+        if(o===c||o.energy<=0)continue;
+        if(c.g.size>o.g.size*1.45){
+          const dx=o.x-c.x,dy=o.y-c.y,rr=c.g.size+o.g.size;
+          if(dx*dx+dy*dy<rr*rr){o.energy=0;c.energy+=o.g.size*7+c.g.size*.5;break;}
+        }
+      }
+    }
+    if(dead){continue;}
+    if(c.energy>=100&&creatures.length<240){
+      // reproduce: pay half the energy, spawn a mutated offspring nearby
+      c.energy*=0.5;
+      if(Math.random()<.3)generation=Math.max(generation,c.generation||1)+ (Math.random()<.02?1:0);
+      spawn(c.x+(Math.random()-.5)*14,c.y+(Math.random()-.5)*14,makeGenome(c.g),38);
+      const baby=creatures[creatures.length-1];baby.generation=generation;
+    }
+  }
+  creatures=creatures.filter(c=>c.energy>0);
+  if(creatures.length===0){seedPop();generation++;
+    for(const c of creatures)c.generation=generation; }
+}
+function draw(){
+  ctx.fillStyle='#071018';ctx.fillRect(0,0,W,H);
+  // food: soft green-gold dots with glow
+  ctx.globalCompositeOperation='lighter';
+  for(const f of foods){
+    ctx.fillStyle='rgba(140,230,120,.16)';ctx.beginPath();ctx.arc(f.x,f.y,f.r*3,0,6.283);ctx.fill();
+    ctx.fillStyle='#b6ff9a';ctx.beginPath();ctx.arc(f.x,f.y,f.r,0,6.283);ctx.fill();
+  }
+  ctx.globalCompositeOperation='source-over';
+  for(const c of creatures){
+    const sp=Math.hypot(c.vx,c.vy),a=Math.atan2(c.vy,c.vx);
+    const low=c.energy<25;
+    ctx.save();ctx.translate(c.x,c.y);ctx.rotate(a);
+    // motion streak when fast (genome speed made visible)
+    if(sp>70){ctx.fillStyle=`hsla(${c.g.hue},90%,65%,.22)`;
+      ctx.fillRect(-c.g.size*2.6,-1.4,c.g.size*2.2,2.8);}
+    // body: triangle with direction indicator; size & colour from genome
+    ctx.fillStyle=low?'#ff6b6b':`hsl(${c.g.hue},85%,${52+c.energy*0.12}%)`;
+    ctx.beginPath();
+    ctx.moveTo(c.g.size*1.5,0);ctx.lineTo(-c.g.size,c.g.size*.85);ctx.lineTo(-c.g.size*.55,0);ctx.lineTo(-c.g.size,-c.g.size*.85);
+    ctx.closePath();ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.85)';
+    ctx.beginPath();ctx.arc(c.g.size*.45,0,Math.max(1,c.g.size*.22),0,6.283);ctx.fill();
+    ctx.restore();
+    // energy ring (thin arc) only when hungry
+    if(low){ctx.strokeStyle='rgba(255,110,110,.7)';ctx.lineWidth=1.4;
+      ctx.beginPath();ctx.arc(c.x,c.y,c.g.size+3.4,-Math.PI/2,-Math.PI/2+6.283*Math.max(0,c.energy/25));ctx.stroke();}
+  }
+  // stats readout
+  if(creatures.length){
+    let ss=0,sn=0,sz=0;for(const c of creatures){ss+=c.g.speed;sn+=c.g.sense;sz+=c.g.size;}
+    const n=creatures.length;
+    hud.textContent=
+`DIGITAL ECOSYSTEM   population ${n}
+food ${foods.length}   generation ${generation}   births ${totalBirths}
+avg speed  ${ (ss/n).toFixed(0)}   avg sense ${(sn/n).toFixed(0)}   avg size ${(sz/n).toFixed(1)}
+move mouse to scatter them · larger creatures hunt smaller ones`;
+  }
+}
+let last=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min(.033,(now-last)/1000);last=now;
+  step(dt);draw();
+}
+seedPop();requestAnimationFrame(frame);
+</script></body></html>

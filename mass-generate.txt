@@ -1,0 +1,8 @@
+Go through each of the folders here. 
+
+In each folder:
+-Read the .txt file ONLY. Do not look at any other files.
+-Do not edit any files. Only create what is asked.
+-Follow the instructions on the .txt file and create the proper html file.
+
+In each of the folders name the html file:
