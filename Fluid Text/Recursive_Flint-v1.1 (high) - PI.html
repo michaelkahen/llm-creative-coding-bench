@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fluid Text</title>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 900, H = 220;
+  canvas.width = W; canvas.height = H;
+
+  // ---------- sample the word "MICHAEL" on an offscreen canvas ----------
+  var tmp = document.createElement('canvas');
+  tmp.width = W; tmp.height = H;
+  var tctx = tmp.getContext('2d');
+  tctx.font = 'bold 80px monospace';
+  tctx.fillText('MICHAEL', 5, 150);
+  var imgData = tctx.getImageData(0, 0, W, H).data;
+  var baseTargets = [];
+  for (var i = 0; i < imgData.length; i += 4) {
+    if (imgData[i + 3] > 30) {
+      var p = i / 4;
+      baseTargets.push({ x: p % W, y: Math.floor(p / W) });
+    }
+  }
+
+  // ---------- particles (>= 800) ----------
+  var N = 900;
+  var px = new Float32Array(N), py = new Float32Array(N);
+  var vx = new Float32Array(N), vy = new Float32Array(N);
+  var bx = new Float32Array(N), by = new Float32Array(N); // base target
+  var phase = new Float64Array(N), bobAmp = new Float32Array(N);
+
+  for (var p = 0; p < N; p++) {
+    px[p] = Math.random() * W;
+    py[p] = Math.random() * H;
+    var ang = Math.random() * Math.PI * 2;
+    var sp = Math.random() * 1.5;
+    vx[p] = Math.cos(ang) * sp;
+    vy[p] = Math.sin(ang) * sp;
+    // assign each particle a target sampled from the text shape
+    var t = baseTargets[Math.floor((p * baseTargets.length) / N)] || { x: W / 2, y: H / 2 };
+    bx[p] = t.x; by[p] = t.y;
+    phase[p] = Math.random() * Math.PI * 2;
+    bobAmp[p] = 12 + Math.random() * 10;
+  }
+
+  // physics constants
+  var KS = 0.05;    // spring stiffness
+  var DAMP = 0.7;   // velocity damping
+  var JITTER = 0.6; // px per frame perturbation
+
+  var mouse = { x: -1000, y: -1000 };
+  canvas.addEventListener('mousemove', function (ev) {
+    var rect = canvas.getBoundingClientRect();
+    mouse.x = ev.clientX - rect.left;
+    mouse.y = ev.clientY - rect.top;
+  });
+
+  var start = null;
+  var SETTLE_TIME = 2; // seconds of formation before the breathing/idle phase
+
+  function frame(now) {
+    if (start === null) start = now;
+    var t = (now - start) / 1000;
+    var settled = t > SETTLE_TIME;
+
+    for (var p = 0; p < N; p++) {
+      // target: base target, plus a subtle breathing perturbation once settled
+      var tx = bx[p], ty = by[p];
+      if (settled) {
+        tx += Math.sin(t * 0.004 + phase[p]) * bobAmp[p];
+        ty += Math.cos(t * 0.004 + phase[p]) * bobAmp[p] * 0.6;
+      }
+
+      // mouse repulsion: push particles near the cursor away
+      var dxm = px[p] - mouse.x, dym = py[p] - mouse.y;
+      var dm = Math.hypot(dxm, dym);
+      if (dm < 120 && dm > 0.001) {
+        var f = (1 - dm / 120) * 0.8;
+        vx[p] += dxm * f;
+        vy[p] += dym * f;
+      }
+
+      // spring physics: F = k*(target - pos) - damping*velocity
+      var rx = tx - px[p], ry = ty - py[p];
+      var fx = rx * KS - vx[p] * DAMP;
+      var fy = ry * KS - vy[p] * DAMP;
+      vx[p] += fx;
+      vy[p] += fy;
+      px[p] += vx[p];
+      py[p] += vy[p];
+      // slight random jitter
+      px[p] += (Math.random() - 0.5) * JITTER;
+      py[p] += (Math.random() - 0.5) * JITTER;
+    }
+
+    // render
+    ctx.fillStyle = '#010103';
+    ctx.fillRect(0, 0, W, H);
+    for (var p2 = 0; p2 < N; p2++) {
+      ctx.fillStyle = 'hsl(' + ((p2 * 47) % 360) + ',80%,60%)';
+      ctx.beginPath();
+      ctx.arc(px[p2], py[p2], 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

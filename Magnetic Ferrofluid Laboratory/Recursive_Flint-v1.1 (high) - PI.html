@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Magnetic Ferrofluid Laboratory</title>
+<style>
+  body { margin:0; background:#030308; color:#ddd; font-family:sans-serif; display:flex; flex-direction:column; align-items:center; }
+  canvas { display:block; background:#050510; cursor:grab; }
+  #ui { position:fixed; bottom:6px; left:8px; color:#9cf; font-size:12px; background:rgba(0,0,0,.5); padding:6px 10px; border-radius:6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">drag poles &middot; click: add pole &middot; f: flip &middot; r: remove &middot; L: field lines</div>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 800, H = 450;
+  canvas.width = W; canvas.height = H;
+
+  var N = 4000; // particles (>= 4000)
+  var CS = 24;  // spatial hash cell size
+  var MAG_RADIUS = 130, MAG_STRENGTH = 30;
+  var COH_DIST = 40, COH_FORCE = 0.02;
+  var SEP_DIST = 14, SEP_FORCE = 0.05;
+  var MAX_POLES = 8;
+
+  var px = new Float32Array(N), py = new Float32Array(N);
+  var vx = new Float32Array(N), vy = new Float32Array(N);
+  var fdx = new Float32Array(N), fdy = new Float32Array(N); // magnetic field direction per particle
+
+  var poles = []; // {x,y,pol,strength}
+  function addPole(x, y) {
+    if (poles.length >= MAX_POLES) return;
+    poles.push({ x: x, y: y, pol: Math.random() < 0.5 ? 1 : -1, strength: 20 + Math.random() * 40 });
+  }
+  addPole(220, 225); addPole(590, 225); addPole(400, 120);
+  var dragPole = -1;
+
+  var viscosity = 0.6;      // damping strength
+  var showFieldLines = true;
+
+  // spatial hash (uniform grid, linked via arrays)
+  var gridW = Math.ceil(W / CS) + 2, gridH = Math.ceil(H / CS) + 2;
+  var head = new Int32Array(gridW * gridH).fill(-1);
+  var nxt = new Int32Array(N);
+
+  function cellIdx(x, y) { return (Math.floor(y / CS) + 1) * gridW + (Math.floor(x / CS) + 1); }
+
+  function rebuildGrid() {
+    head.fill(-1);
+    for (var i = 0; i < N; i++) {
+      var cx = Math.floor(px[i] / CS), cy = Math.floor(py[i] / CS);
+      var idx = cy * gridW + cx;
+      nxt[i] = head[idx];
+      head[idx] = i;
+    }
+  }
+
+  // iterate neighbors of particle i within COH_DIST (and capture nearest for separation)
+  function forEachNeighbor(i, cb) {
+    var cx = Math.floor(px[i] / CS), cy = Math.floor(py[i] / CS);
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        var idx = (cy + dy) * gridW + (cx + dx);
+        if (idx < 0 || idx >= head.length) continue;
+        for (var j = head[idx]; j >= 0; j = nxt[j]) {
+          if (j === i) continue;
+          var ddx = px[j] - px[i], ddy = py[j] - py[i];
+          var d = Math.hypot(ddx, ddy);
+          if (d < COH_DIST) cb(j, ddx / d, ddy / d, d);
+        }
+      }
+    }
+  }
+
+  function initParticles() {
+    for (var i = 0; i < N; i++) {
+      px[i] = Math.random() * W;
+      py[i] = Math.random() * H;
+      vx[i] = (Math.random() - 0.5) * 0.5;
+      vy[i] = (Math.random() - 0.5) * 0.5;
+      fdx[i] = 0; fdy[i] = 0;
+    }
+  }
+  initParticles();
+
+  // ---------- interaction ----------
+  function cellFromEvent(ev) {
+    var rect = canvas.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  }
+  canvas.addEventListener('pointerdown', function (ev) {
+    var p = cellFromEvent(ev);
+    // if a pole is under the pointer, drag it
+    var best = -1, bd = 25 * 25;
+    for (var i = 0; i < poles.length; i++) {
+      var dx = poles[i].x - p.x, dy = poles[i].y - p.y;
+      if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; best = i; }
+    }
+    if (best >= 0) { dragPole = best; canvas.setPointerCapture(ev.pointerId); return; }
+    if (ev.button === 0) addPole(p.x, p.y);
+  });
+  canvas.addEventListener('pointermove', function (ev) {
+    if (dragPole >= 0) {
+      var p = cellFromEvent(ev);
+      poles[dragPole].x = p.x; poles[dragPole].y = p.y;
+    }
+  });
+  canvas.addEventListener('pointerup', function (ev) { dragPole = -1; });
+  window.addEventListener('keydown', function (ev) {
+    if (ev.key === 'f') { // flip nearest pole polarity
+      var best = -1, bd = Infinity;
+      for (var i = 0; i < poles.length; i++) {
+        var dx = poles[i].x - W / 2, dy = poles[i].y - H / 2;
+        var d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = i; }
+      }
+      if (best >= 0) poles[best].pol *= -1;
+    } else if (ev.key === 'r') { // remove nearest pole
+      var best = -1, bd = Infinity;
+      for (var i = 0; i < poles.length; i++) {
+        var dx = poles[i].x - W / 2, dy = poles[i].y - H / 2;
+        var d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; best = i; }
+      }
+      if (best >= 0) poles.splice(best, 1);
+    } else if (ev.key === 'l') { showFieldLines = !showFieldLines; }
+  });
+
+  // ---------- physics ----------
+  var dt = 1 / 60;
+  function step() {
+    rebuildGrid();
+    for (var i = 0; i < N; i++) {
+      // magnetic forces from all poles (poles are few, direct loop is fine)
+      var fx = 0, fy = 0;
+      for (var p = 0; p < poles.length; p++) {
+        var dx = px[i] - poles[p].x, dy = py[i] - poles[p].y;
+        var d = Math.hypot(dx, dy);
+        if (d > 0 && d < MAG_RADIUS) {
+          // like poles repel, opposite attract
+          var s = poles[p].pol > 0 ? -1 : 1;
+          var ux = dx / d, uy = dy / d;
+          var f = s * MAG_STRENGTH / (1 + d / 20);
+          fx += ux * f; fy += uy * f;
+          // record field direction (for overlay)
+          fdx[i] += ux; fdy[i] += uy;
+        }
+      }
+      // cohesion + separation via spatial hash neighbors
+      var sumX = 0, sumY = 0, cnt = 0;
+      var nearest = -1, nd = SEP_DIST * SEP_DIST;
+      forEachNeighbor(i, function (j, ux, uy, d) {
+        cnt++; sumX += px[j]; sumY += py[j];
+        var ddx = px[i] - px[j], ddy = py[i] - py[j];
+        if (ddx * ddx + ddy * ddy < nd) { nd = ddx * ddx + ddy * ddy; nearest = j; }
+      });
+      if (cnt > 0) { fx += (sumX / cnt - px[i]) * COH_FORCE; fy += (sumY / cnt - py[i]) * COH_FORCE; }
+      if (nearest >= 0) {
+        var dx = px[i] - px[nearest], dy = py[i] - py[nearest];
+        var d = Math.sqrt(nd) || 0.001;
+        fx += (dx / d) * SEP_FORCE; fy += (dy / d) * SEP_FORCE;
+      }
+      // cap force
+      var fl = Math.hypot(fx, fy);
+      if (fl > 1) { fx /= fl; fy /= fl; fl = 1; }
+      fx *= fl; fy *= fl;
+      vx[i] += fx * dt;
+      vy[i] += fy * dt;
+      // damping
+      var drag = Math.exp(-viscosity * dt);
+      vx[i] *= drag; vy[i] *= drag;
+      px[i] += vx[i] * dt;
+      py[i] += vy[i] * dt;
+      // keep inside container
+      if (px[i] < 0) px[i] = 0; if (px[i] > W) px[i] = W;
+      if (py[i] < 0) py[i] = 0; if (py[i] > H) py[i] = H;
+    }
+  }
+
+  // ---------- rendering: density surface + particles + optional field lines ----------
+  function render() {
+    // density grid (lower resolution) from particle counts
+    var DG = 100, DH = 56;
+    var cellCount = new Float32Array(DG * DH);
+    for (var i = 0; i < N; i++) {
+      var cx = Math.floor((px[i] / W) * DG), cy = Math.floor((py[i] / H) * DH);
+      if (cx >= 0 && cx < DG && cy >= 0 && cy < DH) cellCount[cy * DG + cx]++;
+    }
+    // draw density cells as glowing metaball-ish blobs
+    for (var yy = 0; yy < DH; yy++) {
+      for (var xx = 0; xx < DG; xx++) {
+        var cnt = cellCount[yy * DG + xx];
+        if (cnt < 2) continue;
+        var r = 6 + cnt * 1.5;
+        ctx.fillStyle = 'rgba(0,220,255,' + Math.min(0.8, cnt / 20) + ')';
+        ctx.beginPath();
+        ctx.arc(xx / DG * W, yy / DH * H, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // particles as a secondary diagnostic layer
+    for (var i2 = 0; i2 < N; i2++) {
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.beginPath();
+      ctx.arc(px[i2], py[i2], 1.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // optional field lines overlay (computed from the same magnetic field)
+    if (showFieldLines) {
+      for (var i3 = 0; i3 < N; i3++) {
+        var m = Math.hypot(fdx[i3], fdy[i3]);
+        if (m < 0.001) continue;
+        ctx.strokeStyle = 'rgba(0,180,255,0.15)';
+        ctx.beginPath();
+        ctx.moveTo(px[i3], py[i3]);
+        ctx.lineTo(px[i3] + fdx[i3] / m * 20, py[i3] + fdy[i3] / m * 20);
+        ctx.stroke();
+      }
+    }
+    // poles
+    for (var p = 0; p < poles.length; p++) {
+      ctx.fillStyle = poles[p].pol > 0 ? '#f44' : '#4f4';
+      ctx.beginPath();
+      ctx.arc(poles[p].x, poles[p].y, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function loop() {
+    step();
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

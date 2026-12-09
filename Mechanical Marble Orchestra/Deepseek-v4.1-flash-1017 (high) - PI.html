@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mechanical Marble Orchestra</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0806; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #stage { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #hud { position: fixed; left: 16px; top: 14px; color: #b59a72; font-size: 12px;
+    line-height: 1.8; pointer-events: none; user-select: none;
+    text-shadow: 0 1px 6px #000; }
+  #hud b { color: #ffe7bf; font-weight: 600; letter-spacing: 0.09em; }
+  #hud .d { color: #5c4c37; }
+  #hud .v { color: #ffd28a; }
+  #tips { position: fixed; right: 16px; bottom: 14px; text-align: right;
+    color: #54452f; font-size: 11px; line-height: 1.9; user-select: none;
+    pointer-events: none; }
+  #tips kbd { color: #b08b58; font-family: inherit; }
+  #start {
+    position: fixed; inset: 0; display: grid; place-items: center;
+    background: rgba(6,5,4,0.72); color: #ffe0ae; letter-spacing: 0.30em;
+    font-size: 13px; text-transform: uppercase; cursor: pointer;
+    transition: opacity 0.45s ease; z-index: 3; text-align: center;
+    line-height: 2.4;
+  }
+  #start .sub { display: block; letter-spacing: 0.16em; font-size: 10px;
+    color: #7d6547; text-transform: none; }
+  #start.hide { opacity: 0; pointer-events: none; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 46%, rgba(0,0,0,0) 50%,
+                rgba(4,2,1,0.8) 100%); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vig"></div>
+<div id="hud">
+  <div><b>MARBLE ORCHESTRA</b> <span class="d">· impulse physics / synth</span></div>
+  <div>marbles <span class="v" id="hMarbles">—</span> ·
+       voices <span class="v" id="hVoices">—</span> ·
+       fps <span class="v" id="hFps">—</span></div>
+  <div>scale <span class="v" id="hScale">—</span> ·
+       gravity <span class="v" id="hGrav">—</span> ·
+       audio <span class="v" id="hAudio">—</span></div>
+</div>
+<div id="tips">
+  <div><kbd>click</kbd> drop marble · <kbd>drag</kbd> the teal ramp</div>
+  <div><kbd>space</kbd> pause · <kbd>R</kbd> reset · <kbd>M</kbd> sound ·
+       <kbd>G</kbd> gravity · <kbd>A</kbd> auto-feed</div>
+</div>
+<div id="start">
+  Marble Orchestra
+  <span class="sub">click to start the machine and enable audio</span>
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   MECHANICAL MARBLE ORCHESTRA
+   ---------------------------------------------------------------------------
+   INTEGRATION.  Fixed 1/120 s steps, max 4 per frame, so the simulation is
+   identical at 30 fps and 144 fps. Marbles integrate gravity into velocity,
+   then collisions are resolved after the position update.
+
+   COLLISION RESPONSE.  For marble-vs-segment we find the closest point on the
+   capsule, then:
+       n  = (m - closest) / |...|           contact normal
+       vn = dot(v_m - v_surface, n)         relative normal speed
+       j  = -(1 + e) * vn / (1/m)           impulse magnitude
+   The marble's velocity is updated by j*n/m and its position is pushed out of
+   the surface by the penetration depth. That positional correction is what
+   stops marbles from sinking into ramps or gaining energy from sustained
+   overlap. Marble-vs-marble uses the same maths with both masses.
+
+   MOVING COMPONENTS.  The seesaw is a real rigid body: contact impulses at an
+   offset from its pivot produce torque, which changes its angular velocity, and
+   a gravity/counterweight term plus damping brings it back. Its surface velocity
+   (omega x r) is fed into the relative-velocity term, so a swinging plank throws
+   marbles properly. The gate is kinematic (motor-driven) and deflects with the
+   same relative-velocity term.
+
+   MUSIC.  Every component owns a pitch on a pentatonic scale. Impact speed maps
+   to gain and to oscillator brightness, envelopes are short (0.1-0.4 s), a
+   per-component and per-marble debounce stops resting contacts from machine-
+   gunning notes, and a hard voice cap bounds the number of live oscillators.
+   =========================================================================== */
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+const hMarbles = document.getElementById('hMarbles');
+const hVoices = document.getElementById('hVoices');
+const hFps = document.getElementById('hFps');
+const hScale = document.getElementById('hScale');
+const hGrav = document.getElementById('hGrav');
+const hAudio = document.getElementById('hAudio');
+const startEl = document.getElementById('start');
+
+let W = 900, H = 700, dpr = 1;
+
+/* ------------------------------------------------------------------ audio */
+let audioCtx = null, master = null, lowpass = null;
+let muted = false;
+let voiceCount = 0;
+const MAX_VOICES = 14;
+
+const SCALE_STEPS = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24, 26, 28, 31];
+const BASE_HZ = 174.6;     // F3-ish pedal, warm
+
+function initAudio() {
+  if (audioCtx) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  master = audioCtx.createGain();
+  master.gain.value = 0.55;
+  lowpass = audioCtx.createBiquadFilter();
+  lowpass.type = 'lowpass';
+  lowpass.frequency.value = 5200;
+  lowpass.Q.value = 0.4;
+  master.connect(lowpass);
+  lowpass.connect(audioCtx.destination);
+}
+
+function noteFreq(step) {
+  return BASE_HZ * Math.pow(2, step / 12);
+}
+
+function playNote(step, speed, timbre) {
+  if (!audioCtx || muted) return;
+  if (voiceCount >= MAX_VOICES) return;
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+
+  const now = audioCtx.currentTime;
+  const f = noteFreq(step);
+  const vel = Math.max(0.012, Math.min(0.20, speed / 2600));
+
+  const osc = audioCtx.createOscillator();
+  osc.type = timbre;
+  osc.frequency.setValueAtTime(f, now);
+
+  // small pitch drop gives the "struck metal" impression
+  if (timbre === 'triangle' || timbre === 'square') {
+    osc.frequency.exponentialRampToValueAtTime(f * 0.985, now + 0.09);
+  }
+
+  const g = audioCtx.createGain();
+  const dur = 0.20 + 0.38 * Math.min(1, speed / 900);
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.exponentialRampToValueAtTime(vel, now + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+  osc.connect(g);
+  g.connect(master);
+  osc.start(now);
+  osc.stop(now + dur + 0.05);
+  voiceCount++;
+  osc.onended = function () {
+    voiceCount--;
+    try { g.disconnect(); } catch (_) {}
+  };
+}
+
+/* -------------------------------------------------------------- components */
+/* Normalised layout, converted to pixels on resize. */
+const layoutDef = {
+  segments: [
+    // funnel (catch + guide)
+    { a: [0.22, 0.07], b: [0.455, 0.235], pitch: 6, kind: 'funnel' },
+    { a: [0.78, 0.07], b: [0.545, 0.235], pitch: 8, kind: 'funnel' },
+    // main ramps
+    { a: [0.055, 0.30], b: [0.395, 0.395], pitch: 4, kind: 'ramp' },
+    { a: [0.945, 0.315], b: [0.605, 0.41], pitch: 5, kind: 'ramp' },
+    { a: [0.10, 0.525], b: [0.42, 0.615], pitch: 2, kind: 'ramp' },
+    { a: [0.90, 0.545], b: [0.58, 0.635], pitch: 3, kind: 'ramp' },
+    // catch basin at the bottom
+    { a: [0.18, 0.885], b: [0.40, 0.925], pitch: 0, kind: 'basin' },
+    { a: [0.82, 0.885], b: [0.60, 0.925], pitch: 1, kind: 'basin' },
+    // draggable deflector
+    { a: [0.475, 0.735], b: [0.635, 0.775], pitch: 9, kind: 'ramp',
+      draggable: true }
+  ],
+  pegs: [
+    { p: [0.50, 0.455], r: 0.020, pitch: 10, kind: 'peg' },
+    { p: [0.545, 0.505], r: 0.017, pitch: 11, kind: 'peg' },
+    { p: [0.455, 0.505], r: 0.017, pitch: 12, kind: 'peg' },
+    { p: [0.30, 0.665], r: 0.016, pitch: 7, kind: 'peg' },
+    { p: [0.70, 0.690], r: 0.018, pitch: 13, kind: 'peg' }
+  ],
+  bumpers: [
+    { p: [0.145, 0.655], r: 0.045, pitch: 5, kind: 'bumper' },
+    { p: [0.865, 0.775], r: 0.040, pitch: 9, kind: 'bumper' }
+  ],
+  seesaw: { p: [0.475, 0.795], len: 0.115, pitch: 8 },
+  gate: { p: [0.845, 0.640], len: 0.070, pitch: 13, speed: 0.85 }
+};
+
+let segments = [];
+let pegs = [];
+let bumpers = [];
+let seesaw = null;
+let gate = null;
+
+function buildMachine() {
+  const sx = W, sy = H;
+  segments = layoutDef.segments.map(function (s) {
+    return {
+      ax: s.a[0] * sx, ay: s.a[1] * sy,
+      bx: s.b[0] * sx, by: s.b[1] * sy,
+      half: 4.5,
+      pitch: s.pitch,
+      kind: s.kind,
+      draggable: !!s.draggable,
+      flash: 0,
+      last: 0,
+      hitLo: 0
+    };
+  });
+  pegs = layoutDef.pegs.map(function (p) {
+    return {
+      x: p.p[0] * sx, y: p.p[1] * sy,
+      r: p.r * Math.min(sx, sy),
+      pitch: p.pitch, kind: p.kind, flash: 0, last: 0
+    };
+  });
+  bumpers = layoutDef.bumpers.map(function (p) {
+    return {
+      x: p.p[0] * sx, y: p.p[1] * sy,
+      r: p.r * Math.min(sx, sy),
+      pitch: p.pitch, kind: p.kind, flash: 0, last: 0
+    };
+  });
+  seesaw = {
+    px: layoutDef.seesaw.p[0] * sx,
+    py: layoutDef.seesaw.p[1] * sy,
+    half: layoutDef.seesaw.len * sx,
+    angle: 0.16, omega: 0,
+    pitch: layoutDef.seesaw.pitch,
+    flash: 0, last: 0,
+    I: 4200,           // moment of inertia (tuned so impacts matter)
+    k: 22,             // counterweight spring back to level
+    damp: 1.6
+  };
+  gate = {
+    px: layoutDef.gate.p[0] * sx,
+    py: layoutDef.gate.p[1] * sy,
+    half: layoutDef.gate.len * sx,
+    angle: 0, omega: layoutDef.gate.speed,
+    pitch: layoutDef.gate.pitch,
+    flash: 0, last: 0
+  };
+}
+
+/* ------------------------------------------------------------------ balls */
+let marbles = [];         // {x,y,vx,vy,r,m,trail[],lastNote,restT}
+const MAX_MARBLES = 44;
+
+let gravity = 1500;
+let paused = false;
+let autoFeed = true;
+let autoTimer = 0;
+const NOTE_DEBOUNCE = 0.075;   // seconds per component
+const MARBLE_DEBOUNCE = 0.085;
+
+function dropMarble(x, y) {
+  if (marbles.length >= MAX_MARBLES) {
+    // recycle the oldest marble so the machine can never grow without bound
+    marbles.shift();
+  }
+  const r = 6.5 + Math.random() * 3.2;
+  marbles.push({
+    x: x, y: y,
+    vx: (Math.random() - 0.5) * 40,
+    vy: 0,
+    r: r,
+    m: r * r * 0.12,
+    trail: [],
+    lastNote: 0,
+    restT: 0
+  });
+}
+
+/* ------------------------------------------------------ collision helpers */
+function hitComponent(comp, speed, step, timbre) {
+  const now = performance.now() / 1000;
+  if (now - comp.last < NOTE_DEBOUNCE) return;
+  comp.last = now;
+  comp.flash = 1;
+  playNote(step, speed, timbre);
+}
+
+/* Resolve a marble against a capsule (segment with radius). */
+function collideSegment(mb, ax, ay, bx, by, half, restitution, surfVx, surfVy,
+                        pitch, timbre, comp) {
+  const ex = bx - ax, ey = by - ay;
+  const len2 = ex * ex + ey * ey;
+  let t = len2 > 1e-9 ? ((mb.x - ax) * ex + (mb.y - ay) * ey) / len2 : 0;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  const cxp = ax + ex * t, cyp = ay + ey * t;
+
+  let dx = mb.x - cxp, dy = mb.y - cyp;
+  const d = Math.sqrt(dx * dx + dy * dy);
+  const rad = mb.r + half;
+  if (d >= rad || d < 1e-9) return;
+
+  const nx = dx / d, ny = dy / d;
+
+  // positional correction: push out of the surface by the overlap
+  const pen = rad - d;
+  mb.x += nx * pen;
+  mb.y += ny * pen;
+
+  // relative normal velocity (surface may be moving)
+  const rvx = mb.vx - surfVx;
+  const rvy = mb.vy - surfVy;
+  const vn = rvx * nx + rvy * ny;
+  if (vn > 0) return;                       // separating already
+
+  const j = -(1 + restitution) * vn;
+  mb.vx += nx * j;
+  mb.vy += ny * j;
+
+  // tangential friction so marbles roll instead of sliding forever
+  const tx = -ny, ty = nx;
+  const vt = rvx * tx + rvy * ty;
+  const friction = 0.16;
+  mb.vx -= tx * vt * friction;
+  mb.vy -= ty * vt * friction;
+
+  if (comp) hitComponent(comp, Math.abs(vn), pitch, timbre);
+}
+
+function collideCircleComp(mb, comp, restitution, timbre) {
+  let dx = mb.x - comp.x, dy = mb.y - comp.y;
+  const d = Math.sqrt(dx * dx + dy * dy);
+  const rad = mb.r + comp.r;
+  if (d >= rad || d < 1e-9) return;
+
+  const nx = dx / d, ny = dy / d;
+  mb.x += nx * (rad - d);
+  mb.y += ny * (rad - d);
+
+  const vn = mb.vx * nx + mb.vy * ny;
+  if (vn > 0) return;
+  const j = -(1 + restitution) * vn;
+  mb.vx += nx * j;
+  mb.vy += ny * j;
+
+  hitComponent(comp, Math.abs(vn), comp.pitch, timbre);
+}
+
+/* ---------------------------------------------------------------- physics */
+function physicsStep(dt) {
+  // --- moving components ------------------------------------------------
+  if (gate) {
+    gate.angle += gate.omega * dt;
+  }
+  if (seesaw) {
+    // counterweight spring + damping, then integrate the plank angle
+    const torque = -seesaw.k * Math.sin(seesaw.angle) - seesaw.damp * seesaw.omega;
+    seesaw.omega += (torque / seesaw.I) * 1500 * dt * 60 * 0.016;
+    seesaw.angle += seesaw.omega * dt;
+    if (seesaw.angle > 0.42) { seesaw.angle = 0.42; seesaw.omega *= -0.25; }
+    if (seesaw.angle < -0.42) { seesaw.angle = -0.42; seesaw.omega *= -0.25; }
+    if (seesaw.omega !== seesaw.omega) seesaw.omega = 0;
+  }
+
+  // --- integrate marbles -------------------------------------------------
+  for (let i = 0; i < marbles.length; i++) {
+    const m = marbles[i];
+    m.vy += gravity * dt;
+    // air drag keeps balls from accelerating forever
+    m.vx *= 0.9995;
+    m.vy *= 0.9995;
+    m.x += m.vx * dt;
+    m.y += m.vy * dt;
+    m.lastNote -= dt;
+    if (m.trail.length > 12) m.trail.shift();
+    m.trail.push(m.x, m.y);
+  }
+
+  // --- broad phase for marble-vs-marble ---------------------------------
+  const CELLS = marbleHash();
+  const cellSize = CELLS.size;
+  const gw = CELLS.gw, gh = CELLS.gh;
+  const counts = CELLS.counts, items = CELLS.items, starts = CELLS.starts;
+
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const c = gy * gw + gx;
+      for (let k = starts[c]; k < starts[c + 1]; k++) {
+        const i = items[k];
+        const a = marbles[i];
+        // compare with own cell and 4 forward neighbours (avoids duplicates)
+        for (let oy2 = 0; oy2 <= 1; oy2++) {
+          for (let ox2 = -1; ox2 <= 1; ox2++) {
+            const nx2 = gx + ox2, ny2 = gy + oy2;
+            if (ny2 >= gh || nx2 < 0 || nx2 >= gw) continue;
+            if (oy2 === 0 && ox2 < 0) continue;
+            const c2 = ny2 * gw + nx2;
+            for (let k2 = starts[c2]; k2 < starts[c2 + 1]; k2++) {
+              const j = items[k2];
+              if (j <= i) continue;
+              resolveMarblePair(a, marbles[j]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // --- static components -------------------------------------------------
+  for (let i = 0; i < marbles.length; i++) {
+    const m = marbles[i];
+
+    for (let s = 0; s < segments.length; s++) {
+      const sg = segments[s];
+      collideSegment(m, sg.ax, sg.ay, sg.bx, sg.by, sg.half, 0.42,
+                     0, 0, sg.pitch, 'triangle', sg);
+    }
+
+    for (let p = 0; p < pegs.length; p++) {
+      collideCircleComp(m, pegs[p], 0.45, 'sine');
+    }
+    for (let b = 0; b < bumpers.length; b++) {
+      collideCircleComp(m, bumpers[b], 0.92, 'square');
+    }
+
+    // --- seesaw: rotated capsule with real angular response -------------
+    if (seesaw) {
+      const ca = Math.cos(seesaw.angle), sa = Math.sin(seesaw.angle);
+      const ax = seesaw.px - ca * seesaw.half, ay = seesaw.py - sa * seesaw.half;
+      const bx = seesaw.px + ca * seesaw.half, by = seesaw.py + sa * seesaw.half;
+
+      const beforeVx = m.vx, beforeVy = m.vy;
+      // surface velocity at the plank's midpoint (approximation, adequate for
+      // the contact torque) -> omega x r
+      const rvx = -sa * seesaw.omega * seesaw.half;
+      const rvy = ca * seesaw.omega * seesaw.half;
+      collideSegment(m, ax, ay, bx, by, 5, 0.35, rvx, rvy,
+                     seesaw.pitch, 'triangle', seesaw);
+
+      // torque from the impulse that the plank applied to the marble
+      const jx = m.vx - beforeVx, jy = m.vy - beforeVy;
+      if (jx !== 0 || jy !== 0) {
+        // contact roughly at the marble; lever arm about the pivot
+        const lx = m.x - seesaw.px, ly = m.y - seesaw.py;
+        const torque = lx * jy - ly * jx;
+        seesaw.omega -= torque / seesaw.I * 26;
+        if (seesaw.omega > 7) seesaw.omega = 7;
+        else if (seesaw.omega < -7) seesaw.omega = -7;
+      }
+    }
+
+    // --- gate -------------------------------------------------------------
+    if (gate) {
+      const ca = Math.cos(gate.angle), sa = Math.sin(gate.angle);
+      const ax = gate.px - ca * gate.half, ay = gate.py - sa * gate.half;
+      const bx = gate.px + ca * gate.half, by = gate.py + sa * gate.half;
+      const rvx = -sa * gate.omega * gate.half;
+      const rvy = ca * gate.omega * gate.half;
+      collideSegment(m, ax, ay, bx, by, 4, 0.55, rvx, rvy,
+                     gate.pitch, 'triangle', gate);
+    }
+
+    // --- floor / walls ----------------------------------------------------
+    if (m.y > H + 40 || m.x < -60 || m.x > W + 60) {
+      marbles.splice(i, 1);
+      i--;
+      continue;
+    }
+    if (m.x < m.r) { m.x = m.r; m.vx = Math.abs(m.vx) * 0.5; }
+    if (m.x > W - m.r) { m.x = W - m.r; m.vx = -Math.abs(m.vx) * 0.5; }
+
+    // rest detection -> recycle, keeps the population bounded
+    const sp2 = m.vx * m.vx + m.vy * m.vy;
+    if (sp2 < 400 && m.y > H * 0.82) {
+      m.restT += dt;
+      if (m.restT > 4.5) { marbles.splice(i, 1); i--; }
+    } else {
+      m.restT = 0;
+    }
+
+    if (m.x !== m.x || m.y !== m.y) { marbles.splice(i, 1); i--; }
+  }
+
+  // --- component flash decay ---------------------------------------------
+  for (let s = 0; s < segments.length; s++) segments[s].flash *= 0.90;
+  for (let p = 0; p < pegs.length; p++) pegs[p].flash *= 0.90;
+  for (let b = 0; b < bumpers.length; b++) bumpers[b].flash *= 0.90;
+  if (seesaw) seesaw.flash *= 0.90;
+  if (gate) gate.flash *= 0.90;
+}
+
+function resolveMarblePair(a, b) {
+  let dx = b.x - a.x, dy = b.y - a.y;
+  let d2 = dx * dx + dy * dy;
+  const rad = a.r + b.r;
+  if (d2 >= rad * rad || d2 < 1e-9) return;
+  const d = Math.sqrt(d2);
+  const nx = dx / d, ny = dy / d;
+
+  // positional correction split by inverse mass
+  const totalInv = 1 / a.m + 1 / b.m;
+  const pen = rad - d;
+  const cA = (1 / a.m) / totalInv;
+  const cB = (1 / b.m) / totalInv;
+  a.x -= nx * pen * cA;
+  a.y -= ny * pen * cA;
+  b.x += nx * pen * cB;
+  b.y += ny * pen * cB;
+
+  // impulse
+  const rvx = b.vx - a.vx, rvy = b.vy - a.vy;
+  const vn = rvx * nx + rvy * ny;
+  if (vn > 0) return;
+  const e = 0.55;
+  const j = -(1 + e) * vn / totalInv;
+  a.vx -= nx * j / a.m;
+  a.vy -= ny * j / a.m;
+  b.vx += nx * j / b.m;
+  b.vy += ny * j / b.m;
+
+  // chime on strong marble-on-marble hits, rate-limited per marble
+  if (Math.abs(vn) > 130 && a.lastNote <= 0) {
+    a.lastNote = MARBLE_DEBOUNCE;
+    playNote(SCALE_STEPS[(Math.random() * 4 | 0) + 4], Math.abs(vn), 'sine');
+  }
+}
+
+/* uniform-grid broad phase for marbles */
+const marbleGrid = {
+  size: 32, gw: 1, gh: 1, counts: null, starts: null, items: null
+};
+function marbleHash() {
+  const g = marbleGrid;
+  g.size = 34;
+  g.gw = Math.max(1, Math.ceil(W / g.size));
+  g.gh = Math.max(1, Math.ceil(H / g.size));
+  const cells = g.gw * g.gh;
+  if (!g.counts || g.counts.length < cells + 1) {
+    g.counts = new Int32Array(cells + 1);
+    g.starts = new Int32Array(cells + 1);
+    g.items = new Int32Array(MAX_MARBLES + 1);
+  }
+  g.counts.fill(0, 0, cells);
+  for (let i = 0; i < marbles.length; i++) {
+    let gx = (marbles[i].x / g.size) | 0;
+    let gy = (marbles[i].y / g.size) | 0;
+    if (gx < 0) gx = 0; else if (gx >= g.gw) gx = g.gw - 1;
+    if (gy < 0) gy = 0; else if (gy >= g.gh) gy = g.gh - 1;
+    g.counts[gy * g.gw + gx]++;
+  }
+  let sum = 0;
+  for (let c = 0; c < cells; c++) { g.starts[c] = sum; sum += g.counts[c]; }
+  g.starts[cells] = sum;
+  g.counts.fill(0, 0, cells);
+  for (let i = 0; i < marbles.length; i++) {
+    let gx = (marbles[i].x / g.size) | 0;
+    let gy = (marbles[i].y / g.size) | 0;
+    if (gx < 0) gx = 0; else if (gx >= g.gw) gx = g.gw - 1;
+    if (gy < 0) gy = 0; else if (gy >= g.gh) gy = g.gh - 1;
+    const c = gy * g.gw + gx;
+    g.items[g.starts[c] + g.counts[c]++] = i;
+  }
+  return g;
+}
+
+/* ---------------------------------------------------------------- drawing */
+const noteRings = [];
+
+function render(t) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // --- background: warm workshop ----------------------------------------
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#120e0a');
+  bg.addColorStop(0.55, '#0d0a07');
+  bg.addColorStop(1, '#070504');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // brass work-light
+  const pool = ctx.createRadialGradient(W * 0.5, H * 0.28, 0, W * 0.5, H * 0.28, Math.max(W, H) * 0.7);
+  pool.addColorStop(0, 'rgba(255,196,120,0.20)');
+  pool.addColorStop(0.45, 'rgba(190,120,58,0.09)');
+  pool.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = pool;
+  ctx.fillRect(0, 0, W, H);
+
+  // --- backboard: frames the machine so the parts read as one instrument ---
+  const bx = W * 0.03, by = H * 0.045, bw = W * 0.94, bh = H * 0.905;
+  const bb = ctx.createLinearGradient(bx, by, bx, by + bh);
+  bb.addColorStop(0, 'rgba(58,40,26,0.92)');
+  bb.addColorStop(0.5, 'rgba(42,29,19,0.92)');
+  bb.addColorStop(1, 'rgba(30,21,14,0.94)');
+  ctx.fillStyle = bb;
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.strokeStyle = 'rgba(196,152,92,0.28)';
+  ctx.lineWidth = 1.4;
+  ctx.strokeRect(bx, by, bw, bh);
+  ctx.strokeStyle = 'rgba(120,90,54,0.18)';
+  ctx.strokeRect(bx + 5, by + 5, bw - 10, bh - 10);
+
+  // faint workshop grid
+  ctx.strokeStyle = 'rgba(200,160,110,0.035)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x < W; x += 48) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 0; y < H; y += 48) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+
+  // --- note rings (secondary audiovisual feedback) ----------------------
+  for (let i = noteRings.length - 1; i >= 0; i--) {
+    const r = noteRings[i];
+    r.life -= 1 / 60;
+    r.rr += 46 / 60;
+    if (r.life <= 0) { noteRings.splice(i, 1); continue; }
+    const a = Math.max(0, r.life / r.max);
+    ctx.strokeStyle = 'rgba(255,205,130,' + (a * 0.5).toFixed(3) + ')';
+    ctx.lineWidth = 1 + a * 1.6;
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, r.rr, 0, 6.2831853);
+    ctx.stroke();
+  }
+
+  // --- segments ---------------------------------------------------------
+  for (let s = 0; s < segments.length; s++) {
+    const sg = segments[s];
+    drawSegment(sg.ax, sg.ay, sg.bx, sg.by, sg.half + 1.5, sg.flash,
+                sg.draggable ? 1 : 0, sg.kind);
+  }
+
+  // --- seesaw -----------------------------------------------------------
+  if (seesaw) {
+    const ca = Math.cos(seesaw.angle), sa = Math.sin(seesaw.angle);
+    drawSegment(seesaw.px - ca * seesaw.half, seesaw.py - sa * seesaw.half,
+                seesaw.px + ca * seesaw.half, seesaw.py + sa * seesaw.half,
+                6, seesaw.flash, 0, 'seesaw');
+    // pivot
+    ctx.fillStyle = '#2a2118';
+    ctx.beginPath(); ctx.arc(seesaw.px, seesaw.py, 6, 0, 6.2831853); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,200,130,0.35)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+
+  // --- gate -------------------------------------------------------------
+  if (gate) {
+    const ca = Math.cos(gate.angle), sa = Math.sin(gate.angle);
+    drawSegment(gate.px - ca * gate.half, gate.py - sa * gate.half,
+                gate.px + ca * gate.half, gate.py + sa * gate.half,
+                4.5, gate.flash, 0, 'gate');
+    ctx.fillStyle = '#241b12';
+    ctx.beginPath(); ctx.arc(gate.px, gate.py, 4.5, 0, 6.2831853); ctx.fill();
+  }
+
+  // --- pegs -------------------------------------------------------------
+  for (let p = 0; p < pegs.length; p++) {
+    const pg = pegs[p];
+    const glow = 0.25 + 0.75 * pg.flash;
+    const grd = ctx.createRadialGradient(pg.x - pg.r * 0.4, pg.y - pg.r * 0.5, 0,
+                                          pg.x, pg.y, pg.r * 2.4);
+    grd.addColorStop(0, 'rgba(255,235,190,' + (0.9 * glow) + ')');
+    grd.addColorStop(0.45, 'rgba(190,150,90,' + (0.5 * glow) + ')');
+    grd.addColorStop(1, 'rgba(80,55,25,0)');
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(pg.x, pg.y, pg.r * 2.4, 0, 6.2831853); ctx.fill();
+    ctx.fillStyle = '#c9a86a';
+    ctx.beginPath(); ctx.arc(pg.x, pg.y, pg.r, 0, 6.2831853); ctx.fill();
+    ctx.fillStyle = 'rgba(255,244,214,0.9)';
+    ctx.beginPath(); ctx.arc(pg.x - pg.r * 0.3, pg.y - pg.r * 0.35, pg.r * 0.42, 0, 6.2831853); ctx.fill();
+  }
+
+  // --- bumpers ----------------------------------------------------------
+  for (let b = 0; b < bumpers.length; b++) {
+    const bp = bumpers[b];
+    const glow = 0.3 + 0.7 * bp.flash;
+    const grd = ctx.createRadialGradient(bp.x, bp.y, 0, bp.x, bp.y, bp.r * 1.8);
+    grd.addColorStop(0, 'rgba(255,180,120,' + (0.55 * glow) + ')');
+    grd.addColorStop(0.6, 'rgba(150,90,50,' + (0.35 * glow) + ')');
+    grd.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(bp.x, bp.y, bp.r * 1.8, 0, 6.2831853); ctx.fill();
+    ctx.fillStyle = bp.flash > 0.2 ? 'rgba(255,190,120,0.95)' : '#8a5a34';
+    ctx.beginPath(); ctx.arc(bp.x, bp.y, bp.r, 0, 6.2831853); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,220,170,0.35)';
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+  }
+
+  // --- marbles + trails --------------------------------------------------
+  for (let i = 0; i < marbles.length; i++) {
+    const m = marbles[i];
+    // trail
+    for (let k = 0; k < m.trail.length; k += 2) {
+      const a = (k / m.trail.length) * 0.22;
+      ctx.fillStyle = 'rgba(255,205,140,' + a.toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(m.trail[k], m.trail[k + 1], m.r * (0.30 + 0.55 * k / m.trail.length),
+              0, 6.2831853);
+      ctx.fill();
+    }
+    const grd = ctx.createRadialGradient(m.x - m.r * 0.35, m.y - m.r * 0.4, m.r * 0.1,
+                                          m.x, m.y, m.r);
+    grd.addColorStop(0, 'rgba(255,252,240,0.98)');
+    grd.addColorStop(0.45, 'rgba(206,220,238,0.95)');
+    grd.addColorStop(1, 'rgba(96,110,128,0.95)');
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, 6.2831853); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.20)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+  }
+}
+
+function drawSegment(ax, ay, bx, by, half, flash, draggable, kind) {
+  const dx = bx - ax, dy = by - ay;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len, ny = dx / len;
+
+  // rail body (a thick rounded capsule drawn as a stroked line)
+  ctx.lineCap = 'round';
+  ctx.lineWidth = half * 2;
+  let base = 'rgba(118,90,58,0.98)';
+  if (kind === 'funnel') base = 'rgba(104,80,52,0.98)';
+  else if (kind === 'basin') base = 'rgba(96,72,48,0.98)';
+  else if (kind === 'seesaw') base = 'rgba(140,104,62,0.98)';
+  else if (kind === 'gate') base = 'rgba(130,96,58,0.98)';
+  ctx.strokeStyle = base;
+  ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+
+  // brass inlay highlight
+  ctx.lineWidth = Math.max(1.4, half * 0.5);
+  ctx.strokeStyle = 'rgba(255,222,168,0.75)';
+  ctx.beginPath();
+  ctx.moveTo(ax + nx * half * 0.35, ay + ny * half * 0.35);
+  ctx.lineTo(bx + nx * half * 0.35, by + ny * half * 0.35);
+  ctx.stroke();
+
+  // impact glow
+  if (flash > 0.02) {
+    ctx.lineWidth = half * 2 + 8;
+    ctx.strokeStyle = 'rgba(255,190,110,' + (flash * 0.30).toFixed(3) + ')';
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+  }
+
+  // draggable marker
+  if (draggable) {
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(120,230,210,0.65)';
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+  }
+  ctx.lineCap = 'butt';
+}
+
+/* ------------------------------------------------------------- interaction */
+let dragSeg = null, dragDX = 0, dragDY = 0;
+
+function localPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+
+function segNear(x, y) {
+  let best = null, bestD = 26;
+  for (let s = 0; s < segments.length; s++) {
+    const sg = segments[s];
+    if (!sg.draggable) continue;
+    const ex = sg.bx - sg.ax, ey = sg.by - sg.ay;
+    const len2 = ex * ex + ey * ey || 1;
+    let t = ((x - sg.ax) * ex + (y - sg.ay) * ey) / len2;
+    t = Math.max(0, Math.min(1, t));
+    const px2 = sg.ax + ex * t, py2 = sg.ay + ey * t;
+    const d = Math.hypot(x - px2, y - py2);
+    if (d < bestD) { bestD = d; best = sg; }
+  }
+  return best;
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  initAudio();
+  startEl.classList.add('hide');
+  const [x, y] = localPoint(e);
+  const sg = segNear(x, y);
+  if (sg) {
+    dragSeg = sg;
+    dragDX = (sg.ax + sg.bx) * 0.5 - x;
+    dragDY = (sg.ay + sg.by) * 0.5 - y;
+    canvas.setPointerCapture(e.pointerId);
+    return;
+  }
+  dropMarble(x, y);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragSeg) return;
+  const [x, y] = localPoint(e);
+  const mx = Math.max(30, Math.min(W - 30, x + dragDX));
+  const my = Math.max(30, Math.min(H - 30, y + dragDY));
+  const cxNow = (dragSeg.ax + dragSeg.bx) * 0.5;
+  const cyNow = (dragSeg.ay + dragSeg.by) * 0.5;
+  const dx = mx - cxNow, dy = my - cyNow;
+  dragSeg.ax += dx; dragSeg.ay += dy;
+  dragSeg.bx += dx; dragSeg.by += dy;
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  dragSeg = null;
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+
+window.addEventListener('keydown', (e) => {
+  initAudio();
+  startEl.classList.add('hide');
+  if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+  else if (e.key === 'r' || e.key === 'R') {
+    marbles.length = 0; buildMachine(); noteRings.length = 0;
+  } else if (e.key === 'm' || e.key === 'M') {
+    muted = !muted;
+    if (master) master.gain.value = muted ? 0 : 0.55;
+  } else if (e.key === 'g' || e.key === 'G') {
+    gravity = gravity === 1500 ? 700 : gravity === 700 ? 2400 : 1500;
+  } else if (e.key === 'a' || e.key === 'A') {
+    autoFeed = !autoFeed;
+  }
+});
+
+/* -------------------------------------------------------------------- setup */
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const prevW = W, prevH = H;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+
+  const sx = prevW ? W / prevW : 1, sy = prevH ? H / prevH : 1;
+  for (let i = 0; i < marbles.length; i++) {
+    marbles[i].x *= sx; marbles[i].y *= sy;
+    marbles[i].trail.length = 0;
+  }
+  buildMachine();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// seed a few marbles so the machine is already playing
+for (let i = 0; i < 4; i++) {
+  dropMarble(W * (0.46 + Math.random() * 0.08), H * 0.03 + i * 14);
+}
+
+/* -------------------------------------------------------------------- loop */
+let lastT = 0, acc = 0, simT = 0, hudT = 0, fpsS = 60, ringTimer = 0;
+const FIXED = 1 / 120;
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.10) dt = 0.10;             // clamp catch-up after tab suspension
+  fpsS += (1 / Math.max(dt, 1e-4) - fpsS) * 0.05;
+
+  acc += dt;
+  let steps = 0;
+  while (acc >= FIXED && steps < 4) {
+    acc -= FIXED;
+    steps++;
+    if (!paused) {
+      simT += FIXED;
+      physicsStep(FIXED);
+
+      autoTimer += FIXED;
+      if (autoFeed && autoTimer > 1.35) {
+        autoTimer = 0;
+        dropMarble(W * (0.46 + Math.random() * 0.09), H * 0.02);
+      }
+    }
+  }
+
+  // spawn note rings near recently flashing components (cheap ambience)
+  ringTimer += dt;
+  if (ringTimer > 0.12) {
+    ringTimer = 0;
+    for (let s = 0; s < segments.length; s++) {
+      if (segments[s].flash > 0.55) {
+        noteRings.push({ x: segments[s].bx, y: segments[s].by, rr: 2,
+                         life: 0.55, max: 0.55 });
+      }
+    }
+    if (bumpers.length && bumpers[0].flash > 0.7) {
+      noteRings.push({ x: bumpers[0].x, y: bumpers[0].y, rr: 2,
+                       life: 0.6, max: 0.6 });
+    }
+  }
+
+  render(simT);
+
+  hudT += dt;
+  if (hudT > 0.2) {
+    hudT = 0;
+    hMarbles.textContent = marbles.length + ' / ' + MAX_MARBLES;
+    hVoices.textContent = voiceCount + ' / ' + MAX_VOICES;
+    hFps.textContent = Math.round(fpsS);
+    hScale.textContent = 'F pentatonic';
+    hGrav.textContent = Math.round(gravity);
+    hAudio.textContent = muted ? 'muted' : (audioCtx ? 'on' : 'waiting for gesture');
+  }
+
+  requestAnimationFrame(loop);
+}
+
+startEl.addEventListener('click', function () {
+  initAudio();
+  startEl.classList.add('hide');
+});
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

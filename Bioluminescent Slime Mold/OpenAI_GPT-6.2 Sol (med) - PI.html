@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Luminous Mycelium · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#b5ffd1;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 03</div><h1>Luminous Mycelium</h1><p>A living map drawn by local decisions</p></div><div class="controls"><button id="food" aria-pressed="true">Nutrient</button><button id="wall" aria-pressed="false">Barrier</button><button id="clear">Clear nutrients</button><button id="wash">Clear barriers</button></div></header>
+<div class="plate"><canvas id="view" aria-label="Luminous Mycelium simulation"></canvas></div>
+<footer><p>CLICK TO FEED     ·     DRAG IN BARRIER MODE     ·     RIGHT-CLICK A NUTRIENT TO REMOVE IT</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const X=288,Y=174,N=X*Y,A=8400, px=new Float32Array(A),py=new Float32Array(A),heading=new Uint16Array(A), ox=new Float32Array(512),oy=new Float32Array(512);
+for(let i=0;i<512;i++){ox[i]=Math.cos(i*TAU/512);oy[i]=Math.sin(i*TAU/512)}
+let trail=new Float32Array(N), next=new Float32Array(N);
+const obstacle=new Uint8Array(N), food=new Float32Array(N), sources=[[90,70],[132,91],[171,81],[203,112],[142,128],[196,48],[64,122],[226,86]];
+const tile=raster(X,Y),tc=tile.getContext('2d'),img=tc.createImageData(X,Y),rgba=img.data;
+let mode='food',held=false,lastX=0,lastY=0,acc=0,last=0;
+for(let i=0;i<A;i++){const a=Math.random()*TAU,r=Math.sqrt(Math.random());px[i]=X/2+Math.cos(a)*X*.32*r;py[i]=Y/2+Math.sin(a)*Y*.35*r;heading[i]=Math.random()*512}
+function nutrients(){
+ food.fill(0);for(const [x,y] of sources)for(let j=Math.max(1,y-23);j<=Math.min(Y-2,y+23);j++)for(let i=Math.max(1,x-23);i<=Math.min(X-2,x+23);i++){
+  const d=((i-x)**2+(j-y)**2)/110; if(d<4.5)food[j*X+i]=Math.max(food[j*X+i],3.1*Math.exp(-d));
+ }
+}
+function switchMode(s){mode=s;$('food').ariaPressed=s==='food';$('wall').ariaPressed=s==='wall'}
+$('food').onclick=()=>switchMode('food');$('wall').onclick=()=>switchMode('wall');$('clear').onclick=()=>{sources.length=0;nutrients()};$('wash').onclick=()=>obstacle.fill(0);
+function coords(e){const [x,y]=pointer(e);return [clamp(Math.floor(x/W*X),1,X-2),clamp(Math.floor(y/H*Y),1,Y-2)]}
+function paint(x,y){for(let j=Math.max(1,y-3);j<=Math.min(Y-2,y+3);j++)for(let i=Math.max(1,x-3);i<=Math.min(X-2,x+3);i++)if((i-x)**2+(j-y)**2<=9)obstacle[j*X+i]=1}
+canvas.oncontextmenu=e=>{e.preventDefault();const [x,y]=coords(e);let idx=-1,d=100;for(let i=0;i<sources.length;i++){const p=sources[i],dd=(p[0]-x)**2+(p[1]-y)**2;if(dd<d){idx=i;d=dd}}if(idx>=0){sources.splice(idx,1);nutrients()}};
+canvas.onpointerdown=e=>{if(e.button!==0)return;const [x,y]=coords(e);if(mode==='food'){if(sources.length<24&&!obstacle[y*X+x]){sources.push([x,y]);nutrients()}}else{held=true;lastX=x;lastY=y;paint(x,y);canvas.setPointerCapture(e.pointerId)}};
+canvas.onpointermove=e=>{if(!held)return;const [x,y]=coords(e),d=Math.max(Math.abs(x-lastX),Math.abs(y-lastY),1);for(let i=0;i<=d;i++)paint(Math.round(lastX+(x-lastX)*i/d),Math.round(lastY+(y-lastY)*i/d));lastX=x;lastY=y};
+canvas.onpointerup=canvas.onpointercancel=()=>held=false;
+function sense(x,y,h){const u=(x+ox[h]*8)|0,v=(y+oy[h]*8)|0;const i=v*X+u,m=((y+oy[h]*4)|0)*X+((x+ox[h]*4)|0);return u<1||u>=X-1||v<1||v>=Y-1||obstacle[i]||obstacle[m]?-5:trail[i]+food[i]}
+function step(){
+ // Compare three forward sensors. Deposit only after moving into unblocked terrain.
+ for(let i=0;i<A;i++){
+  const x=px[i],y=py[i];let h=heading[i],f=sense(x,y,h),l=sense(x,y,(h-49)&511),r=sense(x,y,(h+49)&511);
+  if(l>f||r>f)h=(h+(l>r?-32:r>l?32:Math.random()<.5?-30:30))&511;
+  h=(h+((Math.random()*15)|0)-7)&511;
+  const u=x+ox[h]*1.03,v=y+oy[h]*1.03,k=(v|0)*X+(u|0),old=(y|0)*X+(x|0);
+  if(u<1||u>=X-1||v<1||v>=Y-1||(obstacle[k]&&!obstacle[old]))h=(h+150+((Math.random()*211)|0))&511;
+  else {px[i]=u;py[i]=v;if(!obstacle[k])trail[k]=Math.min(7,trail[k]+.27)}
+  heading[i]=h;
+ }
+ // Masked neighbors reflect trail at obstacles rather than diffusing through them.
+ for(let y=1;y<Y-1;y++)for(let x=1;x<X-1;x++){
+  const k=y*X+x,v=trail[k];next[k]=obstacle[k]?0:.967*(v+.19*((obstacle[k-1]?v:trail[k-1])+(obstacle[k+1]?v:trail[k+1])+(obstacle[k-X]?v:trail[k-X])+(obstacle[k+X]?v:trail[k+X])-4*v));
+ }
+ const old=trail;trail=next;next=old;
+}
+function frame(ms){
+ acc+=Math.min(.048,(ms-last)/1000);last=ms;while(acc>=1/60){step();acc-=1/60}
+ for(let i=0,k=0;i<N;i++,k+=4){
+  const f=clamp((trail[i]-.057)*.56,0,1),p=f*f,bg=.8+.2*Math.sin(i/X*.028);
+  rgba[k]=obstacle[i]?63:5+f*24+p*149;rgba[k+1]=obstacle[i]?36:11*bg+f*156+p*80;rgba[k+2]=obstacle[i]?74:19+f*104+p*53;rgba[k+3]=255;
+ }
+ tc.putImageData(img,0,0);ctx.drawImage(tile,0,0,W,H);
+ ctx.save();ctx.globalCompositeOperation='screen';ctx.globalAlpha=.29;ctx.filter=`blur(${Math.max(2,W/145)}px)`;ctx.drawImage(tile,0,0,W,H);ctx.restore();
+ for(const [x,y] of sources){const u=(x+.5)*W/X,v=(y+.5)*H/Y;ctx.strokeStyle=obstacle[y*X+x]?'#906d98':'#f8d993';ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();ctx.arc(u,v,6,0,TAU);ctx.stroke();ctx.fillRect(u-1,v-1,2,2)}
+ readout.textContent=`${A.toLocaleString()} AGENTS / ${sources.length} NUTRIENTS / LIVE`;requestAnimationFrame(frame);
+}
+nutrients();new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: Each agent compares three forward-offset samples of trail and nutrient scent, turning toward the stronger side with a small exploratory jitter. Deposition reinforces busy routes, while masked diffusion and explicit decay let unused routes disappear and keep trails from crossing barriers. Typed agent arrays, cached headings, and a modest lighting raster keep thousands of agents practical on the CPU. -->
+</body></html>

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Fold Archive · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#80e8ff;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 10</div><h1>The Fold Archive</h1><p>A first-person atlas of linked thresholds</p></div><div class="controls"><button id="reset">Reset position</button><button id="map" aria-pressed="true">Minimap</button></div></header>
+<div class="plate"><canvas id="view" aria-label="The Fold Archive simulation"></canvas></div>
+<footer><p>W / S MOVE · A / D STRAFE · ← / → TURN · CLICK FOR MOUSE LOOK</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const MW=20,MH=15, map=new Uint8Array(MW*MH), LIMIT=4, RANGE=37, RW=406,RH=236;
+for(let y=0;y<MH;y++)for(let x=0;x<MW;x++)if(x===0||y===0||x===MW-1||y===MH-1)map[y*MW+x]=1;
+function wall(x,y,w,h,v=1){for(let j=y;j<y+h;j++)for(let i=x;i<x+w;i++)map[j*MW+i]=v}
+wall(2,4,1,7,2);wall(11,4,1,7,2);wall(3,4,4,1);wall(8,4,3,1);wall(3,10,2,1);wall(6,10,5,1);
+wall(4,1,1,2,2);wall(7,2,8,1);wall(16,2,1,6,2);wall(13,5,2,1);wall(14,8,5,1);wall(13,10,1,4,2);wall(5,12,5,1);wall(15,11,3,1,2);
+const portals=[
+ {cx:2,cy:7,nx:1,ny:0,to:1,color:[67,239,255]}, {cx:11,cy:7,nx:-1,ny:0,to:0,color:[255,119,82]},
+ {cx:16,cy:5,nx:-1,ny:0,to:3,color:[205,135,255]}, {cx:16,cy:11,nx:0,ny:1,to:2,color:[145,255,147]}
+];
+const atPortal=new Int8Array(map.length);atPortal.fill(-1);
+portals.forEach((p,i)=>{p.x=p.cx+.5+p.nx*.5;p.y=p.cy+.5+p.ny*.5;p.tx=-p.ny;p.ty=p.nx;atPortal[p.cy*MW+p.cx]=i});
+const screen=raster(RW,RH),sc=screen.getContext('2d'),image=sc.createImageData(RW,RH),pix=image.data, keys=new Set();
+const segX=new Float64Array(LIMIT+1),segY=new Float64Array(LIMIT+1),segVX=new Float64Array(LIMIT+1),segVY=new Float64Array(LIMIT+1),segD=new Float64Array(LIMIT+1);
+let x=5.5,y=7.29,angle=.012,last=0,walk=0,hop=0,lock=0,show=true,maxDepth=0;
+const solid=(x,y)=>x<0||y<0||x>=MW||y>=MH||map[(y|0)*MW+(x|0)]!==0;
+canvas.tabIndex=0;
+const reset=()=>{x=5.5;y=7.29;angle=.012;walk=hop=lock=0;keys.clear()};$('reset').onclick=()=>{reset();canvas.focus()};
+$('map').onclick=()=>{show=!show;$('map').ariaPressed=show;canvas.focus()};
+const valid=['KeyW','KeyS','KeyA','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'];
+addEventListener('keydown',e=>{if(valid.includes(e.code)&&!['INPUT','BUTTON'].includes(e.target.tagName)){e.preventDefault();keys.add(e.code)}});addEventListener('keyup',e=>keys.delete(e.code));addEventListener('blur',()=>keys.clear());
+canvas.onclick=()=>{if(document.pointerLockElement!==canvas&&canvas.requestPointerLock){try{const p=canvas.requestPointerLock();if(p)p.catch(()=>{})}catch{}}};
+addEventListener('mousemove',e=>{if(document.pointerLockElement===canvas)angle+=e.movementX*.0027});
+function clear(x,y){const r=.138;return !solid(x-r,y-r)&&!solid(x+r,y-r)&&!solid(x-r,y+r)&&!solid(x+r,y+r)}
+function move(dx,dy){
+ // The same rigid frame transform is used for a portal-crossing ray or player. The radius margin keeps bodies clear of jambs.
+ if(!lock)for(const p of portals){
+  const old=(x-p.x)*p.nx+(y-p.y)*p.ny,newD=old+dx*p.nx+dy*p.ny;
+  if(old<0||newD>.17||newD>=old)continue;
+  const u=(x+dx-p.x)*p.tx+(y+dy-p.y)*p.ty;if(Math.abs(u)>.302)continue;
+  const q=portals[p.to],a=Math.cos(angle),b=Math.sin(angle),nf=a*p.nx+b*p.ny,tf=a*p.tx+b*p.ty;
+  const nx=q.x-q.tx*u+q.nx*(.19+Math.max(0,.17-newD)),ny=q.y-q.ty*u+q.ny*(.19+Math.max(0,.17-newD));
+  if(clear(nx,ny)){x=nx;y=ny;angle=Math.atan2(-q.ny*nf-q.ty*tf,-q.nx*nf-q.tx*tf);lock=.19;hop++;return}
+ }
+ if(clear(x+dx,y))x+=dx;if(clear(x,y+dy))y+=dy;
+}
+function shade(ms){
+ const dirX=Math.cos(angle),dirY=Math.sin(angle),aspect=clamp(W/H,.88,3),fov=.53+.10*aspect, focal=RH*.86, horizon=RH*.5+Math.sin(walk)*1.3;
+ maxDepth=0;
+ for(let col=0;col<RW;col++){
+  const camera=(2*(col+.5)/RW-1)*fov, rx0=dirX-dirY*camera,ry0=dirY+dirX*camera;
+  let sx=x,sy=y,rx=rx0,ry=ry0,dist=0,side=0,hit=1,u=0,rim=-1,rimD=0,rimU=0,limitHit=false,depth=0;
+  // DDA advances from one grid edge to the next. Rays have unit forward component, so t already gives perpendicular depth.
+  for(let pass=0;pass<=LIMIT;pass++){
+   segX[pass]=sx;segY[pass]=sy;segVX[pass]=rx;segVY[pass]=ry;segD[pass]=dist;
+   let mx=Math.floor(sx),my=Math.floor(sy),t=0;
+   const stepx=rx<0?-1:1,stepy=ry<0?-1:1,ddx=1/(Math.abs(rx)||1e-12),ddy=1/(Math.abs(ry)||1e-12);
+   let ax=(stepx<0?sx-mx:mx+1-sx)*ddx,ay=(stepy<0?sy-my:my+1-sy)*ddy;
+   for(let cell=0;cell<64;cell++){
+    if(ax<ay){t=ax;ax+=ddx;mx+=stepx;side=0}else{t=ay;ay+=ddy;my+=stepy;side=1}
+    if(mx<0||my<0||mx>=MW||my>=MH||t+dist>RANGE){t=RANGE-dist;hit=0;break}
+    hit=map[my*MW+mx];if(hit)break;
+   }
+   dist+=t;const hx=sx+rx*t,hy=sy+ry*t;u=side?hx-Math.floor(hx):hy-Math.floor(hy);
+   const idx=atPortal[my*MW+mx],p=portals[idx];
+   if(!hit||!p||(side===0?-stepx!==p.nx:-stepy!==p.ny))break;
+   const offset=(hx-p.x)*p.tx+(hy-p.y)*p.ty;
+   if(rim<0){rim=idx;rimD=dist;rimU=offset}
+   if(Math.abs(offset)>.433)break;
+   if(pass===LIMIT||dist>=RANGE-1){limitHit=true;break}
+   const q=portals[p.to],n=rx*p.nx+ry*p.ny,tan=rx*p.tx+ry*p.ty;
+   sx=q.x-q.tx*offset+q.nx*.0001;sy=q.y-q.ty*offset+q.ny*.0001;rx=-q.nx*n-q.tx*tan;ry=-q.ny*n-q.ty*tan;depth++;
+  }
+  maxDepth=Math.max(maxDepth,depth);
+  const dh=focal*.5/Math.max(.045,dist),wallFog=Math.exp(-dist*.101),rimH=rim<0?0:focal*.5/Math.max(.045,rimD);
+  for(let j=0;j<RH;j++){
+   const yy=j+.5-horizon,v=Math.abs(yy),p=(j*RW+col)*4;let r,g,b;
+   if(v<dh&&hit){
+    const z=yy/(dh*2)+.5, seam=z%.2<.011||((u+(Math.floor(z*5)%2)*.25)%.5)<.018,pat=seam?.51:1+.08*Math.sin(u*59)+.095*Math.sin(z*98), light=(side?.73:1)*pat*wallFog;
+    r=8+(hit===2?64:79)*light;g=12+(hit===2?95:76)*light;b=22+(hit===2?117:110)*light;
+    if(z>.39&&z<.42){r+=12*wallFog;g+=44*wallFog;b+=52*wallFog}
+    if(limitHit){const n=(.5+.5*Math.sin(u*26+z*38-ms*.002))*wallFog;r=15+n*33;g=17+n*41;b=27+n*70}
+   }else{
+    const d=Math.min(RANGE,focal*.5/Math.max(1,v));
+    // A floor or ceiling sample beyond a portal belongs to the transformed ray segment.
+    let k=depth;while(k>0&&d<segD[k])k--;
+    const a=segX[k]+segVX[k]*(d-segD[k]),bx=segY[k]+segVY[k]*(d-segD[k]),fu=a-Math.floor(a),fv=bx-Math.floor(bx),fog=Math.exp(-d*.093),tile=(Math.floor(a)+Math.floor(bx))&1;
+    const line=fu<.026||fv<.025;
+    if(yy>0){r=8+(tile?31:24)*fog;g=13+(line?58:tile?47:35)*fog;b=24+(line?77:tile?62:49)*fog}
+    else{const stripe=fv>.44&&fv<.56;r=9+(stripe?55:26)*fog;g=13+(stripe?73:34)*fog;b=24+(stripe?101:50)*fog}
+   }
+   if(rim>=0&&v<=rimH){const edge=Math.max(Math.abs(rimU)*2,v/rimH),color=portals[rim].color,glow=edge>.855?.75+.18*Math.sin(ms*.006+j*.057):Math.max(0,edge-.65)*.3+.028;r=r*(1-glow)+color[0]*glow;g=g*(1-glow)+color[1]*glow;b=b*(1-glow)+color[2]*glow}
+   pix[p]=r;pix[p+1]=g;pix[p+2]=b;pix[p+3]=255;
+  }
+ }
+ sc.putImageData(image,0,0);ctx.drawImage(screen,0,0,W,H);
+}
+function mini(){
+ const s=Math.min(7,W/105,H/52),a=W-MW*s-22,b=18;
+ ctx.fillStyle='#080e19e8';ctx.fillRect(a-5,b-5,MW*s+10,MH*s+10);
+ for(let j=0;j<MH;j++)for(let i=0;i<MW;i++)if(map[j*MW+i]){ctx.fillStyle=map[j*MW+i]===2?'#46526a':'#2b354b';ctx.fillRect(a+i*s,b+j*s,s-.45,s-.45)}
+ for(const p of portals){ctx.strokeStyle=`rgb(${p.color.join(',')})`;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(a+(p.x-.45*p.tx)*s,b+(p.y-.45*p.ty)*s);ctx.lineTo(a+(p.x+.45*p.tx)*s,b+(p.y+.45*p.ty)*s);ctx.stroke()}
+ ctx.fillStyle='#faffff';ctx.strokeStyle='#faffff';ctx.lineWidth=1;ctx.beginPath();ctx.arc(a+x*s,b+y*s,2.6,0,TAU);ctx.fill();ctx.beginPath();ctx.moveTo(a+x*s,b+y*s);ctx.lineTo(a+(x+Math.cos(angle)*1.1)*s,b+(y+Math.sin(angle)*1.1)*s);ctx.stroke();
+}
+function frame(ms){
+ const dt=Math.min(.044,(ms-last)/1000);last=ms;lock=Math.max(0,lock-dt);
+ angle+=((keys.has('ArrowRight')?1:0)-(keys.has('ArrowLeft')?1:0))*dt*2.1;
+ const f=Number(keys.has('KeyW')||keys.has('ArrowUp'))-Number(keys.has('KeyS')||keys.has('ArrowDown')),l=Number(keys.has('KeyD'))-Number(keys.has('KeyA')),speed=2.6*dt/(Math.hypot(f,l)||1);
+ if(f||l){move((Math.cos(angle)*f-Math.sin(angle)*l)*speed,(Math.sin(angle)*f+Math.cos(angle)*l)*speed);walk+=dt*11}
+ shade(ms);if(show)mini();ctx.fillStyle='#cdeaffc8';ctx.fillRect(W*.5-4,H*.5,8,1);ctx.fillRect(W*.5,H*.5-4,1,8);
+ readout.textContent=`RAY DEPTH ${maxDepth}/${LIMIT} / ${hop} CROSSINGS / ${RW} COLUMNS`;requestAnimationFrame(frame);
+}
+new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: DDA visits the next horizontal or vertical grid boundary until it hits a wall; the ray parameter is already perpendicular depth because its forward component is one. A portal remaps the hit offset and direction between the wall frames, and the player uses the same orientation transform with body clearance and a short re-entry lock. Recursion is limited to four traversals and a maximum cumulative distance. The renderer uses a 406×236 internal canvas to keep the CPU pixel pass lightweight. -->
+</body></html>

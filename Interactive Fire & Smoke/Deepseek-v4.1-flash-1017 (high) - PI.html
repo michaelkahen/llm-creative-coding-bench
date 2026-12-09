@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Interactive Fire &amp; Smoke — combustion field</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #060406; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #sim { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #hud { position: fixed; left: 16px; top: 14px; color: #d79a63; font-size: 12px;
+    line-height: 1.75; pointer-events: none; user-select: none;
+    text-shadow: 0 0 14px rgba(255,110,30,0.35), 0 1px 4px #000; }
+  #hud b { color: #ffd7a8; font-weight: 600; letter-spacing: 0.08em; }
+  #hud .d { color: #7a4a2c; }
+  #tools { position: fixed; right: 16px; top: 14px; text-align: right;
+    font-size: 11px; color: #7a4a2c; user-select: none; pointer-events: none;
+    line-height: 1.9; }
+  #tools .on { color: #ffb066; text-shadow: 0 0 10px rgba(255,120,30,0.6); }
+  #tools kbd { color: #c3855a; font-family: inherit; }
+  #tip { position: fixed; left: 16px; bottom: 14px; color: #5a3620; font-size: 11px;
+    letter-spacing: 0.1em; user-select: none; pointer-events: none; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 70%, rgba(0,0,0,0) 40%,
+                rgba(0,0,0,0.7) 100%); }
+</style>
+</head>
+<body>
+<canvas id="sim"></canvas>
+<div id="vig"></div>
+<div id="hud">
+  <div><b>COMBUSTION FIELD</b></div>
+  <div id="hStats">grid —</div>
+  <div id="hWind">wind —</div>
+  <div id="hHeat">heat —</div>
+</div>
+<div id="tools">
+  <div><kbd>1</kbd> <span id="m1" class="on">ignite</span> &nbsp;
+       <kbd>2</kbd> <span id="m2">fuel</span> &nbsp;
+       <kbd>3</kbd> <span id="m3">wall</span></div>
+  <div><kbd>G</kbd> gust &nbsp;·&nbsp; <kbd>C</kbd> clear &nbsp;·&nbsp;
+       <kbd>P</kbd> pause</div>
+</div>
+<div id="tip">drag to apply the selected tool</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   INTERACTIVE FIRE & SMOKE — grid combustion
+   ---------------------------------------------------------------------------
+   Three coupled fields live on the same 120x80 grid (plus an air-velocity
+   field): temperature, fuel, smoke.
+
+   COMBUSTION   for every cell holding fuel whose temperature is above the
+                ignition threshold, we burn a small slice of fuel each step:
+
+                    burn  = min(fuel, BURN * (temp - IGNITE) * dt)
+                    fuel -= burn
+                    temp += burn * HEAT          (exothermic)
+                    smoke+= burn * SMOKE_YIELD
+
+                Heat is lost to the neighbourhood by diffusion and to the
+                ambient by cooling, so a flame only advances while fuel remains
+                — the front stalls naturally when it runs out.
+
+   TRANSPORT    semi-Lagrangian advection: each cell samples the field at
+                (x - u*dt, y - v*dt) with bilinear interpolation. Velocities come
+                from buoyancy (hot air is lighter -> negative y), a slowly
+                wandering wind, and a cheap sin/cos turbulence term. Damping and
+                clamps on all fields keep the whole thing bounded forever.
+
+   SHADING      temperature drives a black -> red -> orange -> yellow -> white
+                ramp; smoke is mixed on top as a cool grey/blue haze, which is
+                what makes the plume read as smoke instead of more fire.
+   =========================================================================== */
+
+const canvas = document.getElementById('sim');
+const ctx = canvas.getContext('2d', { alpha: false });
+const hStats = document.getElementById('hStats');
+const hWind = document.getElementById('hWind');
+const hHeat = document.getElementById('hHeat');
+const m1 = document.getElementById('m1');
+const m2 = document.getElementById('m2');
+const m3 = document.getElementById('m3');
+
+/* ------------------------------------------------------------------- grid */
+const GW = 120, GH = 80;
+const N = GW * GH;
+
+let temp, temp2;
+let fuel;
+let smoke, smoke2;
+let vx, vy, vx2, vy2;
+let wall;
+
+function alloc() {
+  temp = new Float32Array(N); temp2 = new Float32Array(N);
+  fuel = new Float32Array(N);
+  smoke = new Float32Array(N); smoke2 = new Float32Array(N);
+  vx = new Float32Array(N); vy = new Float32Array(N);
+  vx2 = new Float32Array(N); vy2 = new Float32Array(N);
+  wall = new Uint8Array(N);
+}
+alloc();
+
+/* --------------------------------------------------------------- constants */
+const IGNITE = 0.12;         // temperature needed to sustain burning
+const BURN = 3.0;            // fuel consumed per second per unit overheat
+const HEAT = 0.90;           // heat released per unit of fuel burned
+const SMOKE_YIELD = 1.7;    // smoke released per unit of fuel burned
+const COOL = 0.985;          // radiative cooling per step
+const AMBIENT = 0.0008;      // heat leak toward room temperature
+const SMOKE_DECAY = 0.9955;
+const BUOYANCY = 34.0;       // cells/s^2 per unit of temperature
+const VEL_DAMP = 0.985;
+const MAX_VEL = 9.0;         // cells per second
+const MAX_TEMP = 1.9;
+const MAX_SMOKE = 1.6;
+
+let windX = 0.30, windY = -0.05;
+let windGust = 0;
+let tSim = 0;
+let paused = false;
+let mode = 1;                // 1 ignite, 2 fuel, 3 wall
+
+/* ----------------------------------------------------------------- helpers */
+function idx(x, y) { return y * GW + x; }
+
+function bilinear(field, x, y) {
+  // Clamp to the domain (open top edge is handled by dissipation)
+  if (x < 0) x = 0; else if (x > GW - 1.001) x = GW - 1.001;
+  if (y < 0) y = 0; else if (y > GH - 1.001) y = GH - 1.001;
+  const x0 = x | 0, y0 = y | 0;
+  const fx = x - x0, fy = y - y0;
+  const i00 = y0 * GW + x0;
+  const i10 = i00 + 1;
+  const i01 = i00 + GW;
+  const i11 = i01 + 1;
+  const a = field[i00] + (field[i10] - field[i00]) * fx;
+  const b = field[i01] + (field[i11] - field[i01]) * fx;
+  return a + (b - a) * fy;
+}
+
+/* ------------------------------------------------------------- the update */
+function step(dt) {
+  const wind = windX + windGust * 2.4;
+  const drag = VEL_DAMP;
+
+  /* ---- 1. air velocity: buoyancy + wind + turbulence, then advect ----- */
+  for (let y = 0; y < GH; y++) {
+    const row = y * GW;
+    for (let x = 0; x < GW; x++) {
+      const i = row + x;
+      if (wall[i]) { vx2[i] = 0; vy2[i] = 0; continue; }
+
+      const t = temp[i];
+      // buoyancy: warm air accelerates upward (negative y)
+      let ax = 0, ay = -t * BUOYANCY;
+
+      // A cheap divergence-free-ish turbulence field, scaled by heat so cold
+      // air stays calm while the plume wiggles.
+      const tb = t * 1.6;
+      if (tb > 0.001) {
+        const fx = Math.sin(y * 0.55 + tSim * 2.3 + x * 0.11);
+        const fy = Math.cos(x * 0.42 - tSim * 1.9 + y * 0.07);
+        ax += fx * 0.045 * tb;
+        ay += fy * 0.030 * tb;
+      }
+
+      // wind pulls the air toward the global wind vector (with vertical shear)
+      const shear = 0.55 + 0.45 * Math.sin(y * 0.09 + tSim * 0.3);
+      ax += (wind * shear - vx[i]) * 0.030;
+      ay += (windY - vy[i]) * 0.020;
+
+      let nvx = (vx[i] + ax * dt);
+      let nvy = (vy[i] + ay * dt);
+      // drag + clamp keep velocities bounded
+      nvx *= drag; nvy *= drag;
+      if (nvx > MAX_VEL) nvx = MAX_VEL; else if (nvx < -MAX_VEL) nvx = -MAX_VEL;
+      if (nvy > MAX_VEL) nvy = MAX_VEL; else if (nvy < -MAX_VEL) nvy = -MAX_VEL;
+      vx2[i] = nvx; vy2[i] = nvy;
+    }
+  }
+
+  /* ---- 2. semi-Lagrangian advection of heat and smoke ------------------ */
+  // Trace backwards along the velocity field and resample. Using vx2/vy2 means
+  // heat moves with the freshly updated air, which is what makes the plume
+  // curl instead of rising in a straight column.
+  for (let y = 0; y < GH; y++) {
+    const row = y * GW;
+    for (let x = 0; x < GW; x++) {
+      const i = row + x;
+      if (wall[i]) { temp2[i] = 0; smoke2[i] = 0; continue; }
+
+      const u = vx2[i] + wind * 0.55;
+      const v = vy2[i];
+      const sx = x - u * dt;
+      const sy = y - v * dt;
+
+      let nt = bilinear(temp, sx, sy) * COOL - AMBIENT;
+      let ns = bilinear(smoke, sx, sy) * SMOKE_DECAY;
+      if (nt < 0) nt = 0;
+      if (ns < 0.0009) ns = 0;
+
+      temp2[i] = nt;
+      smoke2[i] = ns;
+    }
+  }
+
+  /* ---- 3. combustion --------------------------------------------------- */
+  for (let y = 0; y < GH; y++) {
+    const row = y * GW;
+    for (let x = 0; x < GW; x++) {
+      const i = row + x;
+      if (wall[i]) continue;
+      const f = fuel[i];
+      if (f <= 0.0005) continue;
+      const t = temp2[i];
+      if (t <= IGNITE) continue;
+
+      // burn rate grows with overheat, capped so a very hot cell cannot
+      // vaporise a whole fuel block in one step
+      let over = t - IGNITE;
+      if (over > 1.1) over = 1.1;
+      let burn = BURN * over * dt;
+      if (burn > f) burn = f;
+      if (burn > 0.22 * dt * 60 / 60 * 4) burn = Math.min(burn, 0.22);
+
+      fuel[i] = f - burn;
+      temp2[i] = Math.min(MAX_TEMP, temp2[i] + burn * HEAT);
+      smoke2[i] = Math.min(MAX_SMOKE, smoke2[i] + burn * SMOKE_YIELD);
+
+      // a spark of radiative spread into the immediate neighbours helps the
+      // front creep sideways through a fuel bed
+      const spread = burn * 1.5;
+      if (spread > 0.0004) {
+        if (x > 0 && !wall[i - 1]) temp2[i - 1] += spread;
+        if (x < GW - 1 && !wall[i + 1]) temp2[i + 1] += spread;
+        if (y > 0 && !wall[i - GW]) temp2[i - GW] += spread;
+      }
+    }
+  }
+
+  /* ---- 4. diffusion / dissipation pass + boundary ----------------------- */
+  for (let y = 1; y < GH - 1; y++) {
+    const row = y * GW;
+    for (let x = 1; x < GW - 1; x++) {
+      const i = row + x;
+      if (wall[i]) { temp2[i] = 0; smoke2[i] = 0; continue; }
+      // gentle 5-point blur: heat and smoke bleed into neighbours
+      const bt = (temp2[i] * 0.80 +
+                 (temp2[i - 1] + temp2[i + 1] + temp2[i - GW] + temp2[i + GW]) * 0.05);
+      const bs = (smoke2[i] * 0.86 +
+                 (smoke2[i - 1] + smoke2[i + 1] + smoke2[i - GW] + smoke2[i + GW]) * 0.035);
+      temp2[i] = bt > MAX_TEMP ? MAX_TEMP : bt;
+      smoke2[i] = bs > MAX_SMOKE ? MAX_SMOKE : bs;
+    }
+  }
+
+  // Open top: smoke escapes, heat fades. Solid sides and floor.
+  for (let x = 0; x < GW; x++) { temp2[x] *= 0.55; smoke2[x] *= 0.72; }
+  for (let y = 0; y < GH; y++) {
+    temp2[y * GW] *= 0.6; smoke2[y * GW] *= 0.8;
+    temp2[y * GW + GW - 1] *= 0.6; smoke2[y * GW + GW - 1] *= 0.8;
+  }
+  for (let x = 0; x < GW; x++) {
+    const i = (GH - 1) * GW + x;
+    temp2[i] *= 0.9; smoke2[i] *= 0.9;
+  }
+
+  /* ---- swap ------------------------------------------------------------- */
+  let t3 = temp; temp = temp2; temp2 = t3;
+  let s3 = smoke; smoke = smoke2; smoke2 = s3;
+  let x3 = vx; vx = vx2; vx2 = x3;
+  let y3 = vy; vy = vy2; vy2 = y3;
+
+  // Fed AFTER the buffer swap so the pilot heat lands in the live buffer
+  // (writing before the swap would be discarded on the next step).
+  feedPilots();
+}
+
+/* --------------------------------------------------------------- fuel beds */
+function seedFuelBed() {
+  // A persistent bed of fuel along the floor with random thickness so the
+  // flame front has organic variation instead of a razor-straight line.
+  for (let x = 0; x < GW; x++) {
+    const h = 3 + Math.floor(2.4 * (1 + Math.sin(x * 0.21 + 1.3))
+                              + Math.random() * 2);
+    for (let k = 0; k < h; k++) {
+      const y = GH - 1 - k;
+      const i = idx(x, y);
+      if (!wall[i]) fuel[i] = Math.max(fuel[i], 0.75 + Math.random() * 0.25);
+    }
+  }
+}
+
+/* Three pilot burners along the hearth. They trickle fuel and a little heat
+   back in so the bed never goes out completely (a real burner does the same),
+   while the fire still has to spread on its own through the rest of the field. */
+const PILOT_X = [16, 60, 104];
+function feedPilots() {
+  for (let k = 0; k < PILOT_X.length; k++) {
+    const px = PILOT_X[k];
+    for (let dy = 1; dy <= 4; dy++) {
+      const y = GH - dy;
+      const i = y * GW + px;
+      if (wall[i]) continue;
+      fuel[i] = Math.min(1.35, fuel[i] + 0.055);
+      if (temp[i] < 0.45) temp[i] = 0.45;
+    }
+  }
+}
+
+/* ---------------------------------------------------------------- rendering */
+const off = document.createElement('canvas');
+off.width = GW; off.height = GH;
+const offCtx = off.getContext('2d');
+const img = offCtx.createImageData(GW, GH);
+const data32 = new Uint32Array(img.data.buffer);
+
+/* Flame gradient lookup: 256 entries from black to white-hot. */
+const flameR = new Uint8Array(256);
+const flameG = new Uint8Array(256);
+const flameB = new Uint8Array(256);
+(function buildGradient() {
+  const stops = [
+    [0.00, 0, 0, 0],
+    [0.10, 26, 4, 2],
+    [0.22, 82, 10, 4],
+    [0.36, 158, 28, 4],
+    [0.50, 220, 68, 8],
+    [0.64, 248, 128, 18],
+    [0.78, 255, 184, 46],
+    [0.90, 255, 226, 132],
+    [1.00, 255, 252, 236]
+  ];
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let a = stops[0], b = stops[stops.length - 1];
+    for (let s = 0; s < stops.length - 1; s++) {
+      if (t >= stops[s][0] && t <= stops[s + 1][0]) { a = stops[s]; b = stops[s + 1]; break; }
+    }
+    const k = (t - a[0]) / Math.max(1e-6, b[0] - a[0]);
+    flameR[i] = Math.round(a[1] + (b[1] - a[1]) * k);
+    flameG[i] = Math.round(a[2] + (b[2] - a[2]) * k);
+    flameB[i] = Math.round(a[3] + (b[3] - a[3]) * k);
+  }
+})();
+
+let embers = [];     // secondary particle layer (sparks), not the fire itself
+
+function render() {
+  let totalHeat = 0;
+
+  for (let y = 0; y < GH; y++) {
+    const row = y * GW;
+    for (let x = 0; x < GW; x++) {
+      const i = row + x;
+
+      if (wall[i]) {
+        // Cool stone: dark slate with a lit top edge if fire is below it.
+        const below = y < GH - 1 ? temp[i + GW] : 0;
+        const r = 20 + below * 90, g = 22 + below * 46, b = 26 + below * 16;
+        data32[i] = 0xff000000 | (Math.min(255, b) << 16) |
+                    (Math.min(255, g) << 8) | Math.min(255, r);
+        continue;
+      }
+
+      const t = temp[i];
+      totalHeat += t;
+      const s = smoke[i];
+
+      // --- flame colour -------------------------------------------------
+      let ti = (t / 1.25);
+      if (ti < 0) ti = 0; else if (ti > 1) ti = 1;
+      const gi = (ti * 255) | 0;
+      let r = flameR[gi], g = flameG[gi], b = flameB[gi];
+
+      // --- smoke haze ---------------------------------------------------
+      // Smoke is cool grey near the flame and bluish-grey higher up. It both
+      // occludes and dims the fire, which is what makes it read as smoke.
+      if (s > 0.002) {
+        const sk = s > 0.9 ? 1 : s / 0.9;
+        const cool = clamp01((GH * 0.55 - y) / (GH * 0.55));   // 1 near the top
+        const sr = 96 + 44 * cool;
+        const sg = 94 + 40 * cool;
+        const sb = 100 + 34 * cool;
+
+        // smoke absorbs the flame, then adds its own scattered light
+        const absorb = 1 - 0.55 * sk;
+        r *= absorb;
+        g *= absorb;
+        b *= absorb;
+        r += sr * sk * 0.85;
+        g += sg * sk * 0.85;
+        b += sb * sk * 0.85;
+      }
+
+      // faint ember glow in the fuel bed so unlit fuel is visible
+      if (t < 0.05 && fuel[i] > 0.05) {
+        const fk = fuel[i] * 0.10;
+        r += 24 * fk * 3; g += 12 * fk * 3; b += 4 * fk * 3;
+      }
+
+      if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+      data32[i] = 0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+    }
+  }
+
+  offCtx.putImageData(img, 0, 0);
+
+  // --- composite to the visible canvas ----------------------------------
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#07050a';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+
+  // --- bloom: two additive passes of the same image ---------------------
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.26;
+  ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  // --- embers ------------------------------------------------------------
+  const sx = canvas.width / GW, sy = canvas.height / GH;
+  ctx.globalCompositeOperation = 'lighter';
+  for (let e = 0; e < embers.length; e++) {
+    const em = embers[e];
+    const a = em.life / em.max;
+    ctx.fillStyle = 'rgba(255,' + Math.round(120 + 100 * a) + ',40,' + (a * 0.8).toFixed(3) + ')';
+    ctx.beginPath();
+    ctx.arc(em.x * sx, em.y * sy, 0.8 + 1.8 * a, 0, 6.2831853);
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  return totalHeat;
+}
+
+function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+function updateEmbers(dt) {
+  // Spawn sparks where the fire is hottest.
+  if (embers.length < 260) {
+    for (let k = 0; k < 3; k++) {
+      const x = (Math.random() * GW) | 0;
+      const y = GH - 1 - ((Math.random() * 6) | 0);
+      const i = idx(x, y);
+      if (temp[i] > 0.45 && !wall[i]) {
+        embers.push({
+          x: x + Math.random() * 0.8, y: y - Math.random() * 2,
+          vx: (Math.random() - 0.5) * 1.6 + windX * 0.6,
+          vy: -2.4 - Math.random() * 3.2,
+          life: 0.7 + Math.random() * 1.1, max: 1.8
+        });
+      }
+    }
+  }
+  for (let e = embers.length - 1; e >= 0; e--) {
+    const em = embers[e];
+    em.vy -= 1.2 * dt;                 // hot air rises
+    em.vx += (windX - em.vx * 0.4) * 0.6 * dt;
+    em.x += em.vx * dt;
+    em.y += em.vy * dt;
+    em.life -= dt;
+    if (em.life <= 0 || em.y < 0 || em.x < 0 || em.x > GW) embers.splice(e, 1);
+  }
+}
+
+/* -------------------------------------------------------------- interaction */
+function brushAt(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const gx = Math.floor((clientX - rect.left) / rect.width * GW);
+  const gy = Math.floor((clientY - rect.top) / rect.height * GH);
+  const R = 4;
+
+  for (let dy = -R; dy <= R; dy++) {
+    const y = gy + dy;
+    if (y < 1 || y >= GH - 1) continue;
+    for (let dx = -R; dx <= R; dx++) {
+      const x = gx + dx;
+      if (x < 1 || x >= GW - 1) continue;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > R * R) continue;
+      const fall = 1 - Math.sqrt(d2) / R;
+      const i = idx(x, y);
+
+      if (mode === 1) {
+        // ignite: bring a little fuel AND a lot of heat
+        if (wall[i]) continue;
+        fuel[i] = Math.min(1.2, fuel[i] + 0.5 * fall);
+        temp[i] = Math.min(MAX_TEMP, temp[i] + 0.9 * fall);
+      } else if (mode === 2) {
+        // fuel: add slow-burning material, no heat
+        if (wall[i]) continue;
+        fuel[i] = Math.min(1.4, fuel[i] + 0.55 * fall);
+      } else {
+        // wall: nonflammable obstacle (clears anything already there)
+        wall[i] = 1;
+        fuel[i] = 0; temp[i] = 0; smoke[i] = 0;
+        vx[i] = 0; vy[i] = 0;
+      }
+    }
+  }
+}
+
+let painting = false;
+canvas.addEventListener('pointerdown', (e) => {
+  painting = true;
+  canvas.setPointerCapture(e.pointerId);
+  brushAt(e.clientX, e.clientY);
+});
+canvas.addEventListener('pointermove', (e) => { if (painting) brushAt(e.clientX, e.clientY); });
+canvas.addEventListener('pointerup', (e) => {
+  painting = false;
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+canvas.addEventListener('pointerleave', () => { painting = false; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+function setMode(m) {
+  mode = m;
+  m1.className = m === 1 ? 'on' : '';
+  m2.className = m === 2 ? 'on' : '';
+  m3.className = m === 3 ? 'on' : '';
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === '1') setMode(1);
+  else if (e.key === '2') setMode(2);
+  else if (e.key === '3') setMode(3);
+  else if (e.key === 'g' || e.key === 'G') windGust = 1.0;
+  else if (e.key === 'p' || e.key === 'P') paused = !paused;
+  else if (e.key === 'c' || e.key === 'C') {
+    wall.fill(0); temp.fill(0); temp2.fill(0);
+    smoke.fill(0); smoke2.fill(0); fuel.fill(0); embers.length = 0;
+    seedFuelBed();
+  }
+});
+
+/* ------------------------------------------------------------------- setup */
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = window.innerWidth, h = window.innerHeight;
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  canvas.style.width = w + 'px';
+  canvas.style.height = h + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* Two stone pillars so the user immediately sees fire routed around obstacles. */
+for (let y = GH - 22; y < GH - 4; y++) {
+  for (let x = 28; x < 32; x++) wall[idx(x, y)] = 1;
+  for (let x = 88; x < 92; x++) wall[idx(x, y)] = 1;
+}
+seedFuelBed();
+
+/* Light it up so the scene is alive immediately. */
+for (let k = 0; k < 5; k++) {
+  const x = 12 + k * 22;
+  for (let y = GH - 6; y < GH - 1; y++) temp[idx(x, y)] = 1.2;
+}
+
+/* -------------------------------------------------------------------- loop */
+let lastT = 0, acc = 0, hudT = 0, fpsS = 60;
+const STEP = 1 / 60;
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.2) dt = 0.2;
+  fpsS += (1 / Math.max(dt, 1e-4) - fpsS) * 0.05;
+
+  acc += dt;
+  let steps = 0;
+  while (acc >= STEP && steps < 3) {
+    acc -= STEP;
+    steps++;
+    tSim += STEP;
+    if (!paused) step(STEP);
+    updateEmbers(STEP);
+
+    // wind wanders slowly; gusts decay exponentially
+    windX = 0.30 + 0.55 * Math.sin(tSim * 0.13) + 0.22 * Math.sin(tSim * 0.41 + 1.1);
+    windY = -0.05 + 0.05 * Math.sin(tSim * 0.21);
+    windGust *= Math.exp(-STEP * 2.2);
+
+    // The hearth bed is replenished continuously (a log fire being fed), so the
+    // simulation always has something to burn. It is still rate-limited: the
+    // fire can only spread where fuel already exists or where the user adds it.
+    for (let k = 0; k < 18; k++) {
+      const x = (Math.random() * GW) | 0;
+      for (let dy = 1; dy <= 5; dy++) {
+        const i = idx(x, GH - dy);
+        if (!wall[i] && fuel[i] < 1.2) fuel[i] += 0.10;
+      }
+    }
+  }
+
+  const heat = render();
+
+  hudT += dt;
+  if (hudT > 0.25) {
+    hudT = 0;
+    hStats.textContent = 'grid ' + GW + '\u00d7' + GH + ' \u00b7 ' + Math.round(fpsS) + ' fps';
+    hWind.textContent = 'wind ' + windX.toFixed(2) + ' \u00b7 gust ' + windGust.toFixed(2);
+    hHeat.textContent = 'heat ' + (heat * 10).toFixed(0) + ' \u00b7 embers ' + embers.length;
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

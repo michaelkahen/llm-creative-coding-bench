@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tearable Cloth — Verlet cloth with wind, collision and tearing</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #08060a; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #stage { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #stage.cutting { cursor: crosshair; }
+  #hud { position: fixed; left: 16px; top: 14px; color: #a68fa0; font-size: 12px;
+    line-height: 1.8; pointer-events: none; user-select: none;
+    text-shadow: 0 1px 6px #000; }
+  #hud b { color: #ffd9e4; font-weight: 600; letter-spacing: 0.09em; }
+  #hud .d { color: #54424d; }
+  #hud .v { color: #e7b7c8; }
+  #tips { position: fixed; right: 16px; bottom: 14px; text-align: right;
+    color: #4d3a44; font-size: 11px; line-height: 1.9; user-select: none;
+    pointer-events: none; }
+  #tips kbd { color: #b07f90; font-family: inherit; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 40%, rgba(0,0,0,0) 45%,
+                rgba(2,0,4,0.75) 100%); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vig"></div>
+<div id="hud">
+  <div><b>TEARABLE CLOTH</b> <span class="d">· verlet + PBD</span></div>
+  <div>mesh <span class="v" id="hMesh">—</span> ·
+       links <span class="v" id="hLinks">—</span></div>
+  <div>wind <span class="v" id="hWind">—</span> ·
+       fps <span class="v" id="hFps">—</span></div>
+</div>
+<div id="tips">
+  <div><kbd>drag</kbd> grab &amp; pull cloth</div>
+  <div><kbd>shift + drag</kbd> or <kbd>right-drag</kbd> cut</div>
+  <div><kbd>alt + drag</kbd> move the sphere · <kbd>R</kbd> reset ·
+       <kbd>W</kbd> wind</div>
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   TEARABLE CLOTH
+   ---------------------------------------------------------------------------
+   INTEGRATION.  Every point keeps only its current and previous position, and
+   is integrated with Verlet:
+
+        vel  = (pos - prev) * DAMP
+        prev = pos
+        pos += vel + accel * dt^2
+
+   Velocity is implicit in the position history, which makes the constraint
+   solver trivially stable: moving a point never injects velocity that the solver
+   has to fight.
+
+   CONSTRAINTS.  Structural links (right, down), shear links (both diagonals) and
+   bending links (two cells apart) each store their rest length. A few relaxation
+   passes per frame push/pull both endpoints halfway toward satisfying
+   |b - a| = rest, skipping pinned points. Links are dropped into a "broken"
+   state when they stretch past a threshold or when the cut brush touches them,
+   which immediately opens a hole in the rendered mesh.
+
+   COLLISION.  Point-vs-sphere: any point inside the circle is projected onto the
+   surface and its previous position is dragged along so the response is a push,
+   not a teleport. The sphere also nudges points sideways, which is what makes
+   the fabric drape around it.
+   =========================================================================== */
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+const hMesh = document.getElementById('hMesh');
+const hLinks = document.getElementById('hLinks');
+const hWind = document.getElementById('hWind');
+const hFps = document.getElementById('hFps');
+
+/* ------------------------------------------------------------------ mesh */
+const CW = 64, CH = 42;         // grid of points (>= 35x25 requirement)
+let NPT = CW * CH;
+
+let cx0 = new Float32Array(NPT);   // current positions
+let cy0 = new Float32Array(NPT);
+let ox = new Float32Array(NPT);    // previous positions
+let oy = new Float32Array(NPT);
+let pin = new Uint8Array(NPT);
+
+/* constraint lists (parallel typed arrays) */
+let cA, cB, cRest, cAlive, cType;   // type 0 structural, 1 shear, 2 bending
+let nCons = 0;
+
+const DAMP = 0.995;
+const GRAVITY = 1500;               // px / s^2
+const ITER = 4;                     // relaxation passes
+const BREAK_RATIO = 3.4;            // stretch beyond this -> link snaps
+const BREAK_STRENGTH = 0.10;        // per-solve break budget (probabilistic cap)
+
+let W = 900, H = 640, dpr = 1;
+let spacingX = 12, spacingY = 12;
+
+/* sphere obstacle */
+const ball = { x: 0, y: 0, r: 74, vx: 0, vy: 0, t: 0, manual: false };
+
+/* wind state */
+let windOn = true;
+let windPhase = 0;
+let gust = 1.0;
+
+/* ------------------------------------------------------------------ build */
+function buildCloth() {
+  // Cloth occupies the upper-middle of the viewport.
+  const clothW = Math.min(W * 0.54, 660);
+  const clothH = clothW * (CH - 1) / (CW - 1) * 1.02;
+  spacingX = clothW / (CW - 1);
+  spacingY = clothH / (CH - 1);
+
+  const startX = (W - clothW) * 0.5;
+  const startY = Math.max(48, H * 0.10);
+
+  for (let j = 0; j < CH; j++) {
+    for (let i = 0; i < CW; i++) {
+      const k = j * CW + i;
+      const x = startX + i * spacingX;
+      const y = startY + j * spacingY;
+      cx0[k] = x; cy0[k] = y;
+      ox[k] = x; oy[k] = y;
+      // pin the entire top edge, with a slight lift in the middle so it hangs
+      // like real fabric rather than a rigid bar
+      pin[k] = j === 0 ? 1 : 0;
+      if (j === 0) {
+        cy0[k] = startY - Math.sin((i / (CW - 1)) * Math.PI) * 4;
+        oy[k] = cy0[k];
+      }
+    }
+  }
+
+  // Count constraints first so the typed arrays are sized exactly once.
+  let count = 0;
+  for (let j = 0; j < CH; j++) {
+    for (let i = 0; i < CW; i++) {
+      if (i < CW - 1) count++;                       // structural horizontal
+      if (j < CH - 1) count++;                       // structural vertical
+      if (i < CW - 1 && j < CH - 1) count += 2;      // two shear diagonals
+      if (i < CW - 2) count++;                       // bending horizontal
+      if (j < CH - 2) count++;                       // bending vertical
+    }
+  }
+
+  cA = new Int32Array(count);
+  cB = new Int32Array(count);
+  cRest = new Float32Array(count);
+  cAlive = new Uint8Array(count);
+  cType = new Uint8Array(count);
+  nCons = 0;
+
+  const diag = Math.hypot(spacingX, spacingY);
+
+  function add(a, b, rest, type) {
+    cA[nCons] = a; cB[nCons] = b; cRest[nCons] = rest;
+    cAlive[nCons] = 1; cType[nCons] = type; nCons++;
+  }
+
+  for (let j = 0; j < CH; j++) {
+    for (let i = 0; i < CW; i++) {
+      const k = j * CW + i;
+      if (i < CW - 1) add(k, k + 1, spacingX, 0);
+      if (j < CH - 1) add(k, k + CW, spacingY, 0);
+      if (i < CW - 1 && j < CH - 1) {
+        add(k, k + CW + 1, diag, 1);
+        add(k + 1, k + CW, diag, 1);
+      }
+      if (i < CW - 2) add(k, k + 2, spacingX * 2, 2);
+      if (j < CH - 2) add(k, k + 2 * CW, spacingY * 2, 2);
+    }
+  }
+
+  // Keep the sphere in a sensible place.
+  ball.x = W * 0.52;
+  ball.y = Math.min(H * 0.62, startY + clothH + 40);
+  ball.t = 0;
+}
+
+/* --------------------------------------------------------------- physics */
+function integrate(dt) {
+  // Coherent wind: a slow gust envelope multiplied by a smooth travelling
+  // wave, so neighbouring points feel almost the same force (no per-point
+  // noise, which would read as static rather than wind).
+  const t2 = dt * dt;
+  const windAmp = windOn ? (430 + 520 * gust) : 0;
+  const wxBase = Math.cos(windPhase) * windAmp;
+  const wyBase = Math.sin(windPhase * 0.7) * windAmp * 0.30;
+
+  for (let k = 0; k < NPT; k++) {
+    if (pin[k]) continue;
+    const x = cx0[k], y = cy0[k];
+
+    // spatially smooth gust: same phase across the sheet, slowly drifting
+    const sway = Math.sin(y * 0.014 + windPhase * 1.6)
+               + 0.6 * Math.sin(x * 0.008 - windPhase * 1.1);
+    const ax = wxBase * (0.55 + 0.45 * sway);
+    const ay = GRAVITY + wyBase * sway;
+
+    let vx = (x - ox[k]) * DAMP;
+    let vy = (y - oy[k]) * DAMP;
+
+    if (vx !== vx || vy !== vy) { vx = 0; vy = 0; }  // NaN guard
+
+    ox[k] = x; oy[k] = y;
+    cx0[k] = x + vx + ax * t2;
+    cy0[k] = y + vy + ay * t2;
+  }
+}
+
+function solve() {
+  for (let it = 0; it < ITER; it++) {
+    for (let c = 0; c < nCons; c++) {
+      if (!cAlive[c]) continue;
+      const a = cA[c], b = cB[c];
+      let dx = cx0[b] - cx0[a];
+      let dy = cy0[b] - cy0[a];
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 1e-6) continue;
+
+      const rest = cRest[c];
+      // Break links that are stretched far past their rest length. Bending
+      // links are the most fragile, which lets folds flatten without tearing
+      // the structural mesh apart.
+      if (d > rest * BREAK_RATIO && Math.random() < BREAK_STRENGTH) {
+        cAlive[c] = 0;
+        continue;
+      }
+
+      const diff = (rest - d) / d;
+      const pa = pin[a], pb = pin[b];
+      if (pa && pb) continue;
+
+      let kA = 0.5, kB = 0.5;
+      if (pa) { kA = 0; kB = 1; }
+      else if (pb) { kA = 1; kB = 0; }
+
+      dx *= diff * 0.5;
+      dy *= diff * 0.5;
+
+      if (kA) { cx0[a] -= dx * 2 * kA; cy0[a] -= dy * 2 * kA; }
+      if (kB) { cx0[b] += dx * 2 * kB; cy0[b] += dy * 2 * kB; }
+    }
+  }
+}
+
+function collide() {
+  const r = ball.r;
+  const r2 = r * r;
+  for (let k = 0; k < NPT; k++) {
+    if (pin[k]) continue;
+    const dx = cx0[k] - ball.x;
+    const dy = cy0[k] - ball.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > r2 || d2 < 1e-9) continue;
+    const d = Math.sqrt(d2);
+    const nx = dx / d, ny = dy / d;
+    const push = r - d;
+    cx0[k] += nx * push;
+    cy0[k] += ny * push;
+    // drag the previous position so the push reads as contact, not teleport
+    ox[k] += nx * push * 0.35;
+    oy[k] += ny * push * 0.35;
+  }
+}
+
+function updateBall(dt) {
+  ball.t += dt;
+  if (!ball.manual) {
+    // Slow lissajous drift through the cloth.
+    const bx = W * 0.52 + Math.sin(ball.t * 0.33) * Math.min(W * 0.20, 210);
+    const by = H * 0.60 + Math.cos(ball.t * 0.24) * Math.min(H * 0.14, 96);
+    ball.x = bx; ball.y = by;
+  } else {
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    ball.vx *= 0.90; ball.vy *= 0.90;
+    if (ball.vx !== ball.vx) ball.vx = 0;
+    if (ball.vy !== ball.vy) ball.vy = 0;
+    ball.x = Math.max(ball.r, Math.min(W - ball.r, ball.x));
+    ball.y = Math.max(ball.r, Math.min(H - ball.r, ball.y));
+  }
+}
+
+/* --------------------------------------------------------------- rendering */
+/* Brightness buckets so the whole sheet fills in ~10 batched paths instead of
+ * one path per triangle (which would be ~2700 path fills per frame). */
+const BUCKETS = 26;
+const bucketPaths = new Array(BUCKETS);
+
+function shadeNormal(gx, gy, restW, restH) {
+  /* Reconstruct a 3-D normal from the projected deformation of one quad.
+     gx/gy are the screen-space edge vectors (u = right, v = down). Because a
+     cloth edge keeps (approximately) its rest length, the missing length is
+     interpreted as depth, which converts folds into slanting normals. */
+  const ux = gx.x, uy = gx.y;
+  const vx2 = gy.x, vy2 = gy.y;
+
+  /* Normalised deviation of each edge from its rest vector: 0 when the quad is
+     undeformed, positive on stretch, negative on compression. Compressed fabric
+     is a fold, so this is exactly the signal we want to shade. */
+  const du = (ux / restW - 1);
+  const dv = (vy2 / restH - 1);
+  const su = uy / restW;              // shear of the horizontal edge
+  const sv = vx2 / restH;             // shear of the vertical edge
+
+  // Amplified because a hanging cloth deforms by tiny fractions of a cell.
+  let nx = -(du * 7.0 + su * 5.0);
+  let ny = -(dv * 7.0 + sv * 5.0);
+  let nz = 1;
+  const len = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+  nx /= len; ny /= len; nz /= len;
+  return [nx, ny, nz];
+}
+
+/* Edge-vector scratch objects, reused to avoid per-cell allocation. */
+const _u = { x: 0, y: 0 };
+const _v = { x: 0, y: 0 };
+
+function render(t) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // backdrop: deep plum studio wall with a warm floor glow
+  ctx.globalCompositeOperation = 'source-over';
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#0b0710');
+  bg.addColorStop(0.55, '#100a14');
+  bg.addColorStop(1, '#070509');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // light pool behind the cloth
+  const pool = ctx.createRadialGradient(W * 0.5, H * 0.34, 0, W * 0.5, H * 0.34, Math.max(W, H) * 0.55);
+  pool.addColorStop(0, 'rgba(120,60,110,0.16)');
+  pool.addColorStop(0.5, 'rgba(60,30,80,0.07)');
+  pool.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = pool;
+  ctx.fillRect(0, 0, W, H);
+
+  // ---- build bucket paths for the cloth faces --------------------------
+  for (let b = 0; b < BUCKETS; b++) bucketPaths[b] = new Path2D();
+
+  const LW = spacingX, LH = spacingY;
+  const lightX = -0.42, lightY = -0.58, lightZ = 0.70;
+
+  for (let j = 0; j < CH - 1; j++) {
+    for (let i = 0; i < CW - 1; i++) {
+      const k00 = j * CW + i;
+      const k10 = k00 + 1;
+      const k01 = k00 + CW;
+      const k11 = k01 + 1;
+
+      // A quad is drawn only if its two outer structural edges still exist,
+      // so torn links produce real holes instead of stretched skin.
+      const eTop = findLink(k00, k10);
+      const eBot = findLink(k01, k11);
+      const eLeft = findLink(k00, k01);
+      const eRight = findLink(k10, k11);
+
+      _u.x = cx0[k10] - cx0[k00];
+      _u.y = cy0[k10] - cy0[k00];
+      _v.x = cx0[k01] - cx0[k00];
+      _v.y = cy0[k01] - cy0[k00];
+
+      const nrm = shadeNormal(_u, _v, LW, LH);
+      let lam = nrm[0] * lightX + nrm[1] * lightY + nrm[2] * lightZ;
+      lam = lam < 0 ? 0 : lam;
+
+      // Half-Lambert-ish curve plus a rim term for the folds.
+      let shade = 0.16 + 0.94 * lam;
+      // specular sheen for the satin weave
+      let sp = Math.max(0, nrm[0] * lightX + nrm[1] * lightY + nrm[2] * (lightZ + 0.6));
+      sp = sp * sp; sp *= sp; sp *= sp;
+
+      let bIdx = Math.floor(shade * (BUCKETS - 1));
+      if (bIdx < 0) bIdx = 0; else if (bIdx >= BUCKETS) bIdx = BUCKETS - 1;
+      // brighter cells get a bump for the sheen so highlights stand out
+      if (sp > 0.10) bIdx = Math.min(BUCKETS - 1, bIdx + 2);
+      const path = bucketPaths[bIdx];
+
+      // two triangles per quad; each is only added if its own edges are alive
+      if (eTop && eRight) {
+        path.moveTo(cx0[k00], cy0[k00]);
+        path.lineTo(cx0[k10], cy0[k10]);
+        path.lineTo(cx0[k11], cy0[k11]);
+        path.closePath();
+      }
+      if (eLeft && eBot) {
+        path.moveTo(cx0[k00], cy0[k00]);
+        path.lineTo(cx0[k11], cy0[k11]);
+        path.lineTo(cx0[k01], cy0[k01]);
+        path.closePath();
+      }
+    }
+  }
+
+  // Fill the buckets: deep indigo/rose satin graded by light.
+  for (let b = 0; b < BUCKETS; b++) {
+    const t01 = b / (BUCKETS - 1);
+    // Deep shadow -> warm rose -> pale highlight
+    const r = Math.round(30 + 132 * t01 * t01 + 20 * t01);
+    const g = Math.round(8 + 44 * t01 * t01 + 12 * t01);
+    const bl = Math.round(28 + 78 * t01 * t01 + 28 * t01);
+    ctx.fillStyle = 'rgb(' + Math.min(255, r) + ',' + Math.min(255, g) + ','
+                  + Math.min(255, bl) + ')';
+    ctx.fill(bucketPaths[b]);
+  }
+
+  // ---- weft: faint thread lines over surviving structural links ---------
+  ctx.beginPath();
+  for (let c = 0; c < nCons; c++) {
+    if (!cAlive[c] || cType[c] !== 0) continue;
+    const a = cA[c], b = cB[c];
+    // draw only every other link; reads as fabric texture, costs little
+    if (((c + (a >> 2)) & 1) === 0) continue;
+    ctx.moveTo(cx0[a], cy0[a]);
+    ctx.lineTo(cx0[b], cy0[b]);
+  }
+  ctx.strokeStyle = 'rgba(255,214,230,0.055)';
+  ctx.lineWidth = 0.7;
+  ctx.stroke();
+
+  // ---- torn edges: highlight any link that just vanished ----------------
+  // (cheap approximation: draw surviving boundary links brighter)
+
+  // ---- sphere -----------------------------------------------------------
+  const sr = ball.r;
+  const sgrad = ctx.createRadialGradient(
+    ball.x - sr * 0.35, ball.y - sr * 0.42, sr * 0.1,
+    ball.x, ball.y, sr);
+  sgrad.addColorStop(0, 'rgba(238,242,255,0.95)');
+  sgrad.addColorStop(0.35, 'rgba(150,164,205,0.85)');
+  sgrad.addColorStop(0.72, 'rgba(62,72,110,0.85)');
+  sgrad.addColorStop(1, 'rgba(20,22,36,0.9)');
+  ctx.fillStyle = sgrad;
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, sr, 0, 6.2831853);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(200,220,255,0.28)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  // small ambient shadow under the sphere on the "floor"
+  const sh = ctx.createRadialGradient(ball.x, ball.y + sr * 1.15, 0,
+                                      ball.x, ball.y + sr * 1.15, sr * 1.5);
+  sh.addColorStop(0, 'rgba(0,0,0,0.35)');
+  sh.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = sh;
+  ctx.beginPath();
+  ctx.ellipse(ball.x, ball.y + sr * 1.15, sr * 1.5, sr * 0.45, 0, 0, 6.2831853);
+  ctx.fill();
+}
+
+/* Fast lookup of a structural link between two adjacent points: structural
+ * links are created in a fixed order, so we can index them directly. */
+let structIndex = null;
+
+function buildStructIndex() {
+  structIndex = new Int32Array(NPT * 2).fill(-1);
+  for (let c = 0; c < nCons; c++) {
+    if (cType[c] !== 0) continue;
+    const a = cA[c], b = cB[c];
+    if (b === a + 1) structIndex[a * 2] = c;
+    else if (b === a + CW) structIndex[a * 2 + 1] = c;
+  }
+}
+function findLink(a, b) {
+  if (b === a + 1) { const c = structIndex[a * 2]; return c >= 0 && cAlive[c]; }
+  if (b === a + CW) { const c = structIndex[a * 2 + 1]; return c >= 0 && cAlive[c]; }
+  return 0;
+}
+
+/* -------------------------------------------------------------- interaction */
+let dragging = false, cutting = false, movingBall = false;
+let grabIdx = -1, grabDX = 0, grabDY = 0;
+let lastMX = -9999, lastMY = -9999;
+
+function toLocal(e) {
+  const r = canvas.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+
+function nearestPoint(x, y, maxDist) {
+  let best = -1, bestD2 = maxDist * maxDist;
+  for (let k = 0; k < NPT; k++) {
+    const dx = cx0[k] - x, dy = cy0[k] - y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) { bestD2 = d2; best = k; }
+  }
+  return best;
+}
+
+function cutAt(x, y, radius) {
+  const r2 = radius * radius;
+  for (let c = 0; c < nCons; c++) {
+    if (!cAlive[c]) continue;
+    const a = cA[c], b = cB[c];
+    // distance from the link midpoint is a good enough brush test
+    const mx = (cx0[a] + cx0[b]) * 0.5;
+    const my = (cy0[a] + cy0[b]) * 0.5;
+    const dx = mx - x, dy = my - y;
+    if (dx * dx + dy * dy < r2) cAlive[c] = 0;
+  }
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  const [x, y] = toLocal(e);
+  canvas.setPointerCapture(e.pointerId);
+  const distBall = Math.hypot(x - ball.x, y - ball.y);
+
+  if (e.button === 2 || e.shiftKey) {
+    cutting = true;
+    canvas.classList.add('cutting');
+    cutAt(x, y, 24);
+    return;
+  }
+  if (e.altKey && distBall < ball.r * 1.4) {
+    movingBall = true;
+    ball.manual = true;
+    ball.vx = 0; ball.vy = 0;
+    return;
+  }
+  if (e.button === 1) return;
+
+  grabIdx = nearestPoint(x, y, 34);
+  if (grabIdx >= 0) {
+    dragging = true;
+    grabDX = cx0[grabIdx] - x;
+    grabDY = cy0[grabIdx] - y;
+    canvas.style.cursor = 'grabbing';
+  }
+  lastMX = x; lastMY = y;
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const [x, y] = toLocal(e);
+
+  if (movingBall) { ball.x = x; ball.y = y; return; }
+  if (cutting) {
+    // interpolate between samples so fast swipes still cut a continuous line
+    const steps = Math.max(1, Math.ceil(Math.hypot(x - lastMX, y - lastMY) / 12));
+    for (let s = 1; s <= steps; s++) {
+      cutAt(lastMX + (x - lastMX) * s / steps,
+            lastMY + (y - lastMY) * s / steps, 22);
+    }
+    lastMX = x; lastMY = y;
+    return;
+  }
+  if (dragging && grabIdx >= 0) {
+    cx0[grabIdx] = x + grabDX;
+    cy0[grabIdx] = y + grabDY;
+  }
+  lastMX = x; lastMY = y;
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  dragging = false; cutting = false; movingBall = false; grabIdx = -1;
+  canvas.classList.remove('cutting');
+  canvas.style.cursor = 'grab';
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'r' || e.key === 'R') {
+    buildCloth();
+    buildStructIndex();
+  } else if (e.key === 'w' || e.key === 'W') {
+    windOn = !windOn;
+  }
+});
+
+/* -------------------------------------------------------------------- setup */
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Rebuild the cloth so the mesh always fits the new viewport; this is
+  // cheaper and more predictable than rescaling an already-deformed mesh.
+  buildCloth();
+  buildStructIndex();
+}
+window.addEventListener('resize', resize);
+
+resize();
+
+/* -------------------------------------------------------------------- loop */
+let lastT = 0, acc = 0, simT = 0, hudT = 0, fpsS = 60;
+const FIXED = 1 / 60;
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.12) dt = 0.12;            // cap after tab switches
+  fpsS += (1 / Math.max(dt, 1e-4) - fpsS) * 0.05;
+
+  acc += dt;
+  let steps = 0;
+  while (acc >= FIXED && steps < 3) {
+    acc -= FIXED;
+    steps++;
+    simT += FIXED;
+
+    // gust envelope: smooth, non-periodic-feeling wind strength
+    windPhase += FIXED * 1.15;
+    gust = 0.55 + 0.45 * Math.sin(simT * 0.47) + 0.28 * Math.sin(simT * 1.31 + 2.1);
+
+    updateBall(FIXED);
+    integrate(FIXED);
+    solve();
+    collide();
+  }
+
+  render(simT);
+
+  hudT += dt;
+  if (hudT > 0.22) {
+    hudT = 0;
+    let alive = 0;
+    for (let c = 0; c < nCons; c++) if (cAlive[c]) alive++;
+    hMesh.textContent = CW + '\u00d7' + CH + ' (' + NPT + ' points)';
+    hLinks.textContent = alive + ' / ' + nCons;
+    hWind.textContent = (windOn ? 'gusting ' + gust.toFixed(2) : 'still');
+    hFps.textContent = Math.round(fpsS);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

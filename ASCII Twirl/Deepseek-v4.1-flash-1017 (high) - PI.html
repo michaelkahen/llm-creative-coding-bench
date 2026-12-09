@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASCII Twirl — mkahen</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #04060a; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  #stage { display: block; width: 100vw; height: 100vh; }
+  /* dark vignette + faint scanlines to sell the "terminal hologram" look */
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background:
+      radial-gradient(ellipse at 50% 48%, rgba(20,60,90,0.16) 0%, rgba(0,0,0,0) 55%,
+                      rgba(0,0,0,0.88) 100%),
+      repeating-linear-gradient(0deg, rgba(255,255,255,0.035) 0 1px,
+                                rgba(0,0,0,0) 1px 3px);
+    mix-blend-mode: screen;
+  }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 14px; text-align: center;
+    color: #2b4d66; font-size: 11px; letter-spacing: 0.42em; text-transform: uppercase;
+    user-select: none; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vignette"></div>
+<div id="hint">ascii ribbon &middot; pseudo-3d twirl</div>
+
+<script>
+"use strict";
+/* =========================================================================
+   ASCII TWIRL
+   -------------------------------------------------------------------------
+   The word "mkahen" is built from a hand-crafted 5x7 ASCII font, then blown up
+   2x so every glyph cell becomes a 2x2 cluster of characters. Each glyph cell is
+   treated as a point on a *ribbon*: it has a horizontal coordinate u in [-1,1]
+   and a vertical coordinate y. The twirl is a shear of rotation angle across
+   the ribbon:
+
+       theta(u, t) = spin(t) + u * twist(t)
+
+   So the left edge of the word rotates about the vertical axis at a different
+   phase than the right edge. A cell's 3D position (before projection) is
+
+       x3 =  u * cos(theta)
+       z3 = -u * sin(theta)        (depth; positive = away from camera)
+
+   and it is projected with a simple pinhole model
+
+       s = focal / (focal + z3)
+       px = cx + x3 * s * halfWidth
+       py = cy + (y + wobble) * s * halfHeight
+
+   Cells whose theta is near +-90deg are seen edge-on (cos -> 0): they squash
+   horizontally, dim, and are drawn with a sparser character from the density
+   ramp, which is the main depth cue. Nothing is ever drawn with a CSS rotate();
+   every character's position, size and brightness is recomputed per frame.
+   ========================================================================= */
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+/* ---------------------------------------------------------------- the font */
+/* Hand-made 5 x 7 ASCII glyphs. '#' = ink, ' ' = paper. */
+const FONT = {
+  m: ["#   #",
+      "## ##",
+      "# # #",
+      "# # #",
+      "#   #",
+      "#   #",
+      "#   #"],
+  k: ["#   #",
+      "#  # ",
+      "# #  ",
+      "##   ",
+      "# #  ",
+      "#  # ",
+      "#   #"],
+  a: [" ### ",
+      "#   #",
+      "#   #",
+      "#####",
+      "#   #",
+      "#   #",
+      "#   #"],
+  h: ["#    ",
+      "#    ",
+      "# ## ",
+      "##  #",
+      "#   #",
+      "#   #",
+      "#   #"],
+  e: [" ### ",
+      "#   #",
+      "#   #",
+      "#####",
+      "#    ",
+      "#   #",
+      " ### "],
+  n: ["# ## ",
+      "##  #",
+      "#   #",
+      "#   #",
+      "#   #",
+      "#   #",
+      "#   #"]
+};
+const WORD = "mkahen";
+
+/* Compose the word into one character grid, then upscale it 2x in both axes.
+   Upscaling keeps the ASCII look (each source cell becomes a 2x2 block of
+   characters) but gives us ~600 addressable cells, which is dense enough for
+   the twirl to read smoothly. */
+const SCALE = 2;
+const LETTER_W = 5, LETTER_H = 7, GAP = 1;
+const rawW = WORD.length * LETTER_W + (WORD.length - 1) * GAP;  // 35
+const rawH = LETTER_H;                                          // 7
+const W = rawW * SCALE;   // 70 characters wide
+const H = rawH * SCALE;   // 14 characters tall
+
+/* cells[i] holds the character to draw for grid column i... we store a flat
+   Uint8Array of 0/1 "ink" so the per-frame loop stays allocation free. */
+const ink = new Uint8Array(W * H);
+(function composeWord() {
+  for (let li = 0; li < WORD.length; li++) {
+    const glyph = FONT[WORD[li]];
+    const x0 = li * (LETTER_W + GAP);
+    for (let r = 0; r < LETTER_H; r++) {
+      const row = glyph[r];
+      for (let c = 0; c < LETTER_W; c++) {
+        if (row[c] !== '#') continue;
+        // 2x upscale: light a SCALE x SCALE block
+        for (let dy = 0; dy < SCALE; dy++) {
+          for (let dx = 0; dx < SCALE; dx++) {
+            const gx = x0 * SCALE + c * SCALE + dx;
+            const gy = r * SCALE + dy;
+            if (gx >= 0 && gx < W && gy >= 0 && gy < H) ink[gy * W + gx] = 1;
+          }
+        }
+      }
+    }
+  }
+})();
+
+/* Precompute the static per-cell parameters (u, y) once. */
+const cellU = new Float32Array(W * H);
+const cellY = new Float32Array(W * H);
+for (let gy = 0; gy < H; gy++) {
+  for (let gx = 0; gx < W; gx++) {
+    const idx = gy * W + gx;
+    cellU[idx] = (gx / (W - 1)) * 2 - 1;                       // -1 .. 1
+    cellY[idx] = ((gy / (H - 1)) * 2 - 1);                      // -1 .. 1 (top = -1)
+  }
+}
+
+/* Density ramp: sparse (edge-on / far) -> dense (facing camera / near). */
+const RAMP = ".:-=+*#%@";
+
+/* ------------------------------------------------------------------ layout */
+let vw = 0, vh = 0, dpr = 1;
+let cx = 0, cy = 0, halfW = 0, fontPx = 16, cellH = 16, cellW = 10;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  vw = window.innerWidth;
+  vh = window.innerHeight;
+  canvas.width = Math.floor(vw * dpr);
+  canvas.height = Math.floor(vh * dpr);
+  canvas.style.width = vw + 'px';
+  canvas.style.height = vh + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  cx = vw / 2;
+  cy = vh / 2;
+
+  // The un-rotated ribbon should span ~80% of the viewport width.
+  halfW = vw * 0.40;
+  const spacingX = (2 * halfW) / (W - 1);   // pixels between adjacent columns
+  // Monospace advance is roughly 0.62 * font size, so pick a font that makes
+  // neighbouring characters sit shoulder to shoulder.
+  fontPx = Math.max(7, Math.min(46, spacingX / 0.62));
+  cellW = fontPx * 0.62;
+  cellH = fontPx * 1.02;
+
+  ctx.font = fontPx.toFixed(1) + 'px ui-monospace, Menlo, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Paint the base plate (we fade rather than clear, so trails survive resize
+  // for at most one frame).
+  ctx.fillStyle = '#04060a';
+  ctx.fillRect(0, 0, vw, vh);
+}
+
+/* ------------------------------------------------------------------- motion */
+const FOCAL = 2.35;      // camera distance in ribbon units (pinhole focal length)
+let spin = 0;            // global rotation about the vertical axis
+let twistPhase = 0;      // slow breathing of the twist amount
+let lastT = 0;
+
+/* Small deterministic-ish sparkle field for the secondary glow layer. */
+const SPARK_N = 90;
+const sparkX = new Float32Array(SPARK_N);
+const sparkY = new Float32Array(SPARK_N);
+const sparkP = new Float32Array(SPARK_N);
+for (let i = 0; i < SPARK_N; i++) {
+  sparkX[i] = Math.random();
+  sparkY[i] = Math.random();
+  sparkP[i] = Math.random() * Math.PI * 2;
+}
+
+function drawSparkles(t) {
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < SPARK_N; i++) {
+    const a = sparkP[i];
+    const px = sparkX[i] * vw + Math.sin(t * 0.35 + a) * 26;
+    const py = sparkY[i] * vh + Math.cos(t * 0.27 + a * 1.7) * 34;
+    const tw = 0.25 + 0.75 * Math.abs(Math.sin(t * 1.6 + a * 3.1));
+    const r = 1 + tw * 1.6;
+    ctx.fillStyle = 'rgba(' + Math.round(90 + 120 * tw) + ','
+                  + Math.round(190 + 60 * tw) + ',255,' + (0.05 + 0.13 * tw) + ')';
+    ctx.beginPath();
+    ctx.arc(px, py, r, 0, 6.2831853);
+    ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* ------------------------------------------------------------------- render */
+function frame(now) {
+  if (!lastT) lastT = now;
+  const dt = Math.min((now - lastT) / 1000, 0.05);   // clamp for tab-switches
+  lastT = now;
+  const t = now / 1000;
+
+  // Advance the two animation phases.
+  spin += dt * 1.05;                 // ~0.17 rev/s
+  twistPhase += dt * 0.55;
+
+  // Twist amount breathes between ~0.35 and ~1.15 radians across the ribbon.
+  const twist = 0.75 + 0.40 * Math.sin(twistPhase);
+  const wobbleAmp = 0.05 + 0.03 * Math.sin(t * 0.7);
+
+  // Motion trails: instead of clearing we lay down a translucent plate.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(4,6,10,0.34)';
+  ctx.fillRect(0, 0, vw, vh);
+
+  drawSparkles(t);
+
+  // Vertical extent derived from the character grid so the ribbon keeps its
+  // typographic aspect ratio.
+  const halfH = (H - 1) * cellH * 0.5;
+
+  // Reflection plane sits just under the ribbon.
+  const reflectY = cy + halfH * 1.55;
+
+  ctx.globalCompositeOperation = 'lighter';
+
+  for (let gy = 0; gy < H; gy++) {
+    for (let gx = 0; gx < W; gx++) {
+      const idx = gy * W + gx;
+      if (!ink[idx]) continue;
+
+      const u = cellU[idx];
+      const v = cellY[idx];
+
+      // ---- twirl: rotation angle is sheared along u --------------------
+      const theta = spin + u * twist;
+      const ct = Math.cos(theta);
+      const st = Math.sin(theta);
+
+      // ---- pseudo-3D position on the rotating ribbon -------------------
+      const x3 = u * ct;
+      const z3 = -u * st * 0.85;              // depth (away from viewer > 0)
+      const persp = FOCAL / (FOCAL + z3);     // pinhole foreshortening
+
+      // gentle ripple in y so the ribbon feels like cloth, not a slab
+      const wob = Math.sin(t * 1.7 + u * 5.0) * wobbleAmp * (0.6 + 0.4 * Math.abs(u));
+
+      const px = cx + x3 * persp * halfW;
+      const py = cy + (v + wob) * persp * halfH;
+
+      // ---- depth / facing cue -----------------------------------------
+      // facing: 1 when the cell is turned toward us, 0 when edge-on.
+      const facing = Math.min(1, Math.abs(ct) * 1.15);
+      const near = Math.min(1, Math.max(0, (persp - 0.72) * 1.9));
+      let bright = 0.10 + 0.62 * facing + 0.28 * near;
+      bright = Math.min(1, bright);
+
+      // Character density follows brightness: edge-on cells dissolve into
+      // sparse punctuation, on-axis cells become solid blocks.
+      const ci = Math.min(RAMP.length - 1, Math.floor(bright * RAMP.length * 1.02));
+      const ch = RAMP[ci];
+
+      // Palette: deep cyan -> electric teal -> violet -> warm gold at the
+      // brightest core, with a slow global hue drift.
+      const hue = 195 - 165 * bright + 10 * Math.sin(t * 0.4 + u * 1.2);
+      const sat = 78 + 18 * bright;
+      const light = 22 + 46 * bright;
+
+      // Horizontally squash edge-on cells (the second half of the twirl
+      // illusion; the projection itself already does most of it).
+      const sx = 0.55 + 0.45 * facing;
+      const fs = fontPx * Math.max(0.78, persp);
+
+      ctx.font = fs.toFixed(1) + 'px ui-monospace, Menlo, Consolas, monospace';
+      ctx.fillStyle = 'hsla(' + hue.toFixed(0) + ',' + sat.toFixed(0) + '%,'
+                    + light.toFixed(0) + '%,' + (0.26 + 0.74 * bright).toFixed(3) + ')';
+
+      // horizontal scale trick: draw with a temporary transform only when the
+      // squash is significant, to keep the common case cheap.
+      if (sx < 0.97) {
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.scale(sx, 1);
+        ctx.fillText(ch, 0, 0);
+        ctx.restore();
+      } else {
+        ctx.fillText(ch, px, py);
+      }
+
+      // ---- secondary effect: dim mirrored reflection -------------------
+      if (gy === H - 1 || gy % 2 === 0) {   // every other row is plenty
+        const ry = 2 * reflectY - py;
+        ctx.fillStyle = 'hsla(' + hue.toFixed(0) + ',70%,' + (light * 0.55).toFixed(0)
+                      + '%,' + (0.035 + 0.10 * bright).toFixed(3) + ')';
+        ctx.fillText(ch, px, ry);
+      }
+    }
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+
+  // Soft halo behind the word so it reads as a glowing hologram.
+  const halo = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(vw, vh) * 0.55);
+  halo.addColorStop(0, 'rgba(30,120,170,0.10)');
+  halo.addColorStop(0.45, 'rgba(50,40,120,0.045)');
+  halo.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, vw, vh);
+  ctx.globalCompositeOperation = 'source-over';
+
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tearable Cloth</title>
+<style>
+  body { margin:0; background:#0a0a10; display:flex; flex-direction:column; align-items:center; color:#ddd; font-family:sans-serif; }
+  canvas { display:block; cursor:crosshair; }
+  #ui { position:fixed; bottom:6px; left:8px; color:#9cf; font-size:12px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">drag cloth points &middot; drag ball &middot; c: cut mode</div>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var GW = 45, GH = 30; // >= 35x25 points
+  var NP = GW * GH;
+  var SPACING = 14;
+  var DAMP = 0.99;
+  var GRAV = 0.35;
+  var dt = 1 / 60;
+
+  // point positions (current + previous for Verlet)
+  var px = new Float32Array(NP), py = new Float32Array(NP);
+  var prevx = new Float32Array(NP), prevy = new Float32Array(NP);
+
+  // constraints: structural (horizontal, vertical) + shear (diagonals)
+  var caA = [], caB = [], caLen = [], caBroken = [];
+  function addC(a, b, len) { caA.push(a); caB.push(b); caLen.push(len); caBroken.push(0); }
+  for (var y = 0; y < GH; y++) for (var x = 0; x < GW - 1; x++) addC(y * GW + x, y * GW + x + 1, SPACING);
+  for (var y = 0; y < GH - 1; y++) for (var x = 0; x < GW; x++) addC(y * GW + x, (y + 1) * GW + x, SPACING);
+  for (var y = 0; y < GH - 1; y++) for (var x = 0; x < GW - 1; x++) {
+    addC(y * GW + x, (y + 1) * GW + (x + 1), SPACING * Math.SQRT2);
+    addC((y + 1) * GW + x, y * GW + (x + 1), SPACING * Math.SQRT2);
+  }
+  var NC = caA.length;
+  var BREAK_THRESHOLD = 12;
+
+  // edge lookup so torn edges are easy to test
+  var edgeMap = new Uint8Array(NP * NP);
+  for (var ec = 0; ec < NC; ec++) edgeMap[caA[ec] * NP + caB[ec]] = 1;
+
+  function edgeExists(a, b) { return edgeMap[a * NP + b] === 1; }
+
+  // initialize positions in a grid, pin the top row
+  function initPoints() {
+    for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) {
+      var i = y * GW + x;
+      px[i] = x * SPACING + 20; py[i] = y * SPACING + 20;
+      prevx[i] = px[i]; prevy[i] = py[i];
+    }
+    for (var x = 0; x < GW; x++) { px[x] = x * SPACING + 20; py[x] = 0; }
+  }
+  initPoints();
+
+  // a movable collision ball
+  var ball = { x: 400, y: 200, r: 18 };
+  var dragIdx = -1, cutMode = false;
+
+  function solveConstraints(passCount) {
+    for (var iter = 0; iter < passCount; iter++) {
+      for (var c = 0; c < NC; c++) {
+        if (caBroken[c]) continue;
+        var a = caA[c], b = caB[c];
+        var dx = px[b] - px[a], dy = py[b] - py[a];
+        var d = Math.hypot(dx, dy) || 0.001;
+        var diff = d - caLen[c];
+        if (Math.abs(diff) < 1e-4) continue;
+        if (Math.abs(diff) > BREAK_THRESHOLD) { caBroken[c] = 1; continue; }
+        var ux = dx / d, uy = dy / d;
+        var corr = Math.abs(diff) * 0.5;
+        if (diff > 0) { // too long: pull together
+          px[a] += ux * corr; py[a] += uy * corr;
+          px[b] -= ux * corr; py[b] -= uy * corr;
+        } else { // too short: push apart
+          px[a] -= ux * corr; py[a] -= uy * corr;
+          px[b] += ux * corr; py[b] += uy * corr;
+        }
+      }
+    }
+  }
+
+  function step() {
+    // Verlet integration
+    for (var i = 0; i < NP; i++) {
+      var nx = px[i] + (px[i] - prevx[i]) * DAMP;
+      var ny = py[i] + (py[i] - prevy[i]) * DAMP + GRAV * dt * dt;
+      prevx[i] = px[i]; prevy[i] = py[i];
+      px[i] = nx; py[i] = ny;
+    }
+    // wind: coherent, time-varying gusts
+    var t = performance.now() / 1000;
+    var wx = 5 * Math.sin(t * 0.7) + 3 * Math.sin(t * 1.3 + 2);
+    var wy = -4 * Math.cos(t * 0.9) + 2 * Math.sin(t * 1.7);
+    for (var i = 0; i < NP; i++) { px[i] += wx * dt; py[i] += wy * dt; }
+    // pin top edge after wind (also refresh Verlet previous positions)
+    for (var x = 0; x < GW; x++) { px[x] = x * SPACING + 20; py[x] = 0; prevx[x] = px[x]; prevy[x] = py[x]; }
+    // collision ball pushes points out of penetration
+    for (var i = 0; i < NP; i++) {
+      var dx = px[i] - ball.x, dy = py[i] - ball.y;
+      var d = Math.hypot(dx, dy);
+      if (d < ball.r && d > 0.001) {
+        var push = (ball.r - d) / d;
+        px[i] -= dx * push; py[i] -= dy * push;
+      }
+    }
+    // constraint relaxation
+    solveConstraints(8);
+  }
+
+  // ---------- interaction ----------
+  function pointFromEvent(ev) {
+    var rect = canvas.getBoundingClientRect();
+    return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+  }
+  canvas.addEventListener('pointerdown', function (ev) {
+    var p = pointFromEvent(ev);
+    if (cutMode) {
+      for (var c = 0; c < NC; c++) {
+        if (caBroken[c]) continue;
+        var mx = (px[caA[c]] + px[caB[c]]) / 2;
+        var my = (py[caA[c]] + py[caB[c]]) / 2;
+        var ddx = mx - p.x, ddy = my - p.y;
+        if (ddx * ddx + ddy * ddy < 100) caBroken[c] = 1;
+      }
+      return;
+    }
+    // grab nearest point
+    var best = -1, bd = 400;
+    for (var i = 0; i < NP; i++) {
+      var d2 = (p.x - px[i]) * (p.x - px[i]) + (p.y - py[i]) * (p.y - py[i]);
+      if (d2 < bd) { bd = d2; best = i; }
+    }
+    if (best >= 0) { dragIdx = best; canvas.setPointerCapture(ev.pointerId); return; }
+    // drag ball
+    if (Math.hypot(p.x - ball.x, p.y - ball.y) < ball.r + 10) { dragIdx = -2; canvas.setPointerCapture(ev.pointerId); }
+  });
+  canvas.addEventListener('pointermove', function (ev) {
+    var p = pointFromEvent(ev);
+    if (dragIdx === -2) { ball.x = p.x; ball.y = p.y; return; }
+    if (dragIdx >= 0) { px[dragIdx] = p.x; py[dragIdx] = p.y; }
+  });
+  canvas.addEventListener('pointerup', function () { dragIdx = -1; });
+  window.addEventListener('keydown', function (ev) { if (ev.key === 'c') cutMode = !cutMode; });
+
+  // ---------- render: filled mesh (quads per grid cell whose edges exist) ----------
+  function render() {
+    ctx.fillStyle = '#0a0a10';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    for (var y = 0; y < GH - 1; y++) {
+      for (var x = 0; x < GW - 1; x++) {
+        var a = y * GW + x;
+        var b = a + 1;          // right neighbour
+        var d = a + GW;        // below neighbour
+        if (!edgeExists(a, b) || !edgeExists(a, d)) continue; // torn edges open the mesh
+        ctx.beginPath();
+        ctx.moveTo(px[a], py[a]);
+        ctx.lineTo(px[b], py[b]);
+        ctx.lineTo(px[d + 1], py[d + 1]);
+        ctx.lineTo(px[d], py[d]);
+        ctx.closePath();
+        // lighting from the quad geometry
+        var e1x = px[b] - px[a], e1y = py[b] - py[a];
+        var e2x = px[d] - px[a], e2y = py[d] - py[a];
+        var cross = e1x * e2y - e1y * e2x;
+        var shade = Math.max(0, Math.min(1, (cross + 500) / 1000));
+        ctx.fillStyle = 'rgb(' + Math.round(40 + 180 * shade) + ',' + Math.round(20 + 60 * shade) + ',' + Math.round(40 + 80 * shade) + ')';
+        ctx.fill();
+      }
+    }
+    // ball
+    ctx.fillStyle = '#aa0';
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // main loop
+  var last = 0;
+  function frame(now) {
+    var t = now || performance.now();
+    var dtNew = Math.min(0.05, (t - last) / 1000 || 0);
+    dt = dtNew;
+    last = t;
+    step();
+    render();
+    requestAnimationFrame(frame);
+  }
+  canvas.width = 800; canvas.height = 450;
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mechanical Marble Orchestra · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#ffcc87;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 09</div><h1>Mechanical Marble Orchestra</h1><p>Gravity score · a machine tuned to D minor pentatonic</p></div><div class="controls"><button id="pause" aria-pressed="false">Pause</button><button id="reset">Reset</button><button id="sound" aria-pressed="false">Sound off</button><button id="gate" aria-pressed="false">Gate left</button><label>Gravity <input id="gravity" type="range" min="260" max="870" step="10" value="570"></label></div></header>
+<div class="plate"><canvas id="view" aria-label="Mechanical Marble Orchestra simulation"></canvas></div>
+<footer><p>CLICK TO DROP MARBLES     ·     SWITCH THE GATE TO DIVERT THE SCORE</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const U=1000,V=690,CELL=26,GX=39,GY=31,CAP=100,DT=1/240;
+const heads=new Int32Array(GX*GY),links=new Int32Array(CAP),balls=[],rings=[],parts=[], notes=[50,53,55,57,60,62,65,67,69,72],names=['D3','F3','G3','A3','C4','D4','F4','G4','A4','C5'];
+const colors=['#e7bf81','#f4aa7e','#86e1d7','#a4bdf7','#dcb0f0'];
+function part(ax,ay,bx,by,r,n,type){const p={ax,ay,bx,by,r,n,type,light:0,t:-1,cx:(ax+bx)/2,cy:(ay+by)/2,a:0,omega:0,len:Math.hypot(bx-ax,by-ay)/2};parts.push(p);return p}
+part(18,120,271,217,5,0,'ramp');part(372,175,155,259,4,2,'ramp');part(616,132,791,224,5,1,'ramp');part(981,143,758,260,4,3,'ramp');
+part(58,281,304,379,5,4,'ramp');part(681,316,924,267,5,6,'ramp');part(332,399,109,485,5,3,'ramp');part(781,421,967,500,5,4,'ramp');
+for(let row=0;row<3;row++)for(let i=0;i<6;i++)part(345+i*65+(row%2?28:0),94+row*59,345+i*65+(row%2?28:0),94+row*59,7,(row*2+i)%notes.length,'peg');
+for(let i=0;i<6;i++){const x=238+i*102,y=473+(i%2)*39;part(x,y,x,y,15,(i+3)%notes.length,'bumper')}
+part(44,540,329,637,5,0,'ramp');part(959,550,685,634,5,1,'ramp');part(558,566,441,605,4,7,'ramp');
+const lever=part(374,305,624,305,5,5,'lever'),gate=part(350,557,488,557,5,8,'gate');
+part(8,40,8,628,4,0,'wall');part(992,40,992,628,4,0,'wall');
+let gateRight=false,play=true,now=0,acc=0,last=0,feed=0,audio=null,bus=null,voices=0,sound=false,hits=0;
+$('pause').onclick=()=>{play=!play;$('pause').ariaPressed=!play;$('pause').textContent=play?'Pause':'Resume'};
+$('gate').onclick=()=>{gateRight=!gateRight;$('gate').ariaPressed=gateRight;$('gate').textContent=gateRight?'Gate right':'Gate left'};
+function soundLabel(){$('sound').ariaPressed=sound;$('sound').textContent=sound?'Sound on':'Sound off'}
+$('sound').onclick=async()=>{
+ if(sound){sound=false;if(bus)bus.gain.setTargetAtTime(.0001,audio.currentTime,.016);soundLabel();return}
+ try{
+  if(!audio){const Audio=window.AudioContext||window.webkitAudioContext;if(!Audio)return;audio=new Audio();bus=audio.createGain();bus.gain.value=.64;const compressor=audio.createDynamicsCompressor();bus.connect(compressor);compressor.connect(audio.destination)}
+  await audio.resume();sound=true;bus.gain.setTargetAtTime(.64,audio.currentTime,.016);soundLabel();
+ }catch{sound=false;soundLabel()}
+};
+function tone(n,impact,metal){
+ if(!sound||!audio||audio.state!=='running'||voices>=19)return;
+ // A brief attack and exponential release remove clicks; the partial fades much faster than the fundamental.
+ const t=audio.currentTime,f=440*2**((notes[n]-69)/12),vol=clamp(impact/530,.035,.34)*.43,len=.22+(.08*metal);
+ const a=audio.createOscillator(),b=audio.createOscillator(),g=audio.createGain(),h=audio.createGain();
+ a.type='sine';b.type='sine';a.frequency.value=f;b.frequency.value=f*(metal?2.76:2);
+ g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(vol,t+.008);g.gain.exponentialRampToValueAtTime(.0001,t+len);
+ h.gain.setValueAtTime(.0001,t);h.gain.exponentialRampToValueAtTime(vol*.25,t+.004);h.gain.exponentialRampToValueAtTime(.0001,t+.09);
+ a.connect(g);b.connect(h);g.connect(bus);h.connect(bus);voices++;
+ a.onended=()=>{a.disconnect();b.disconnect();g.disconnect();h.disconnect();voices--};a.start(t);b.start(t);a.stop(t+len+.02);b.stop(t+len+.02);
+}
+function drop(x,y){if(balls.length>=CAP)return;const r=6+Math.random()*3;balls.push({x,y,px:x,py:y,vx:(Math.random()-.5)*93,vy:17+Math.random()*34,r,m:1/(r*r/52),ink:Math.floor(Math.random()*colors.length),t:-1,age:0})}
+function reset(){balls.length=rings.length=0;hits=0;now=feed=0;lever.a=lever.omega=gate.a=0;for(const p of parts){p.t=-1;p.light=0}for(let i=0;i<44;i++)drop(74+(i%16)*55,16+Math.floor(i/16)*26+Math.random()*9)}
+$('reset').onclick=reset;canvas.onpointerdown=e=>{const [x,y]=pointer(e);for(let i=0;i<3;i++)drop(clamp(x/W*U+(i-1)*20,19,U-19),clamp(y/H*V,9,V-16))};
+function impact(p,a,x,y,approach){
+ // Shared material cooldown and per-marble cooldown stop persistent contact from retriggering notes.
+ if(p.type==='wall'||approach<48||now-p.t<.085||now-a.t<.11)return;
+ p.t=a.t=now;p.light=1;hits++;if(rings.length<100)rings.push({x,y,t:now,n:p.n});tone(p.n,approach,p.type==='peg'||p.type==='bumper');
+}
+function segment(a,p){
+ const dx=p.bx-p.ax,dy=p.by-p.ay,s=clamp(((a.x-p.ax)*dx+(a.y-p.ay)*dy)/(dx*dx+dy*dy||1),0,1),x=p.ax+dx*s,y=p.ay+dy*s;
+ const ux=a.x-x,uy=a.y-y,d2=ux*ux+uy*uy,r=a.r+p.r;if(d2>=r*r)return;
+ const d=Math.sqrt(d2),nx=d>.00001?ux/d:0,ny=d>.00001?uy/d:-1,depth=r-d;
+ a.x+=nx*depth*.94;a.y+=ny*depth*.94;
+ const moving=p.type==='lever'||p.type==='gate',rx=x-p.cx,ry=y-p.cy,rvx=moving?-p.omega*ry:0,rvy=moving?p.omega*rx:0;
+ const normal=(a.vx-rvx)*nx+(a.vy-rvy)*ny;if(normal>=0)return;
+ const leverArm=rx*ny-ry*nx,ii=p.type==='lever'?.000085:0,restitution=-normal<33?.04:p.type==='bumper'?.92:.57;
+ const j=-(1+restitution)*normal/(a.m+leverArm*leverArm*ii);
+ a.vx+=nx*j*a.m;a.vy+=ny*j*a.m;p.omega-=leverArm*j*ii;
+ const tang=clamp(((a.vx-rvx)*-ny+(a.vy-rvy)*nx)*.065,-8,8);a.vx+=ny*tang;a.vy-=nx*tang;
+ impact(p,a,x,y,-normal);
+}
+function pair(a,b){
+ const dx=b.x-a.x,dy=b.y-a.y,r=a.r+b.r,d2=dx*dx+dy*dy;if(d2>=r*r)return;
+ const d=Math.sqrt(d2),nx=d>1e-6?dx/d:1,ny=d>1e-6?dy/d:0,total=a.m+b.m,over=(r-d)*.55/total;
+ a.x-=nx*over*a.m;a.y-=ny*over*a.m;b.x+=nx*over*b.m;b.y+=ny*over*b.m;
+ const rel=(b.vx-a.vx)*nx+(b.vy-a.vy)*ny;if(rel>=0)return;
+ const j=-1.57*rel/total;a.vx-=j*nx*a.m;a.vy-=j*ny*a.m;b.vx+=j*nx*b.m;b.vy+=j*ny*b.m;
+}
+function tilt(p){const ca=Math.cos(p.a)*p.len,sa=Math.sin(p.a)*p.len;p.ax=p.cx-ca;p.bx=p.cx+ca;p.ay=p.cy-sa;p.by=p.cy+sa}
+function step(g){
+ now+=DT;feed+=DT;if(feed>.11){feed-=.11;if(balls.length<72){const lane=Math.floor(Math.random()*4);drop(167+lane*219+Math.random()*92,-12)}}
+ lever.omega=clamp(lever.omega+(-lever.a*22-lever.omega*5)*DT,-4,4);lever.a+=lever.omega*DT;if(Math.abs(lever.a)>.53){lever.a=clamp(lever.a,-.53,.53);lever.omega*=-.38}tilt(lever);
+ const before=gate.a;gate.a+=((gateRight?.53:-.47)-gate.a)*DT*6;gate.omega=(gate.a-before)/DT;tilt(gate);
+ for(let i=balls.length-1;i>=0;i--){const a=balls[i];a.age+=DT;if(a.y>V+40||a.age>19){balls[i]=balls[balls.length-1];balls.pop();continue}
+  // Fixed-step semi-implicit Euler integration with a speed cap bounds displacement between collision checks.
+  a.vy+=g*DT;const speed=Math.min(1,615/(Math.hypot(a.vx,a.vy)||1));a.vx*=speed;a.vy*=speed;a.x+=a.vx*DT;a.y+=a.vy*DT;
+  for(const p of parts)if(a.x>=Math.min(p.ax,p.bx)-26&&a.x<=Math.max(p.ax,p.bx)+26&&a.y>=Math.min(p.ay,p.by)-26&&a.y<=Math.max(p.ay,p.by)+26)segment(a,p);
+ }
+ heads.fill(-1);
+ for(let i=0;i<balls.length;i++){
+  const a=balls[i],x=clamp(Math.floor(a.x/CELL),0,GX-1),y=clamp(Math.floor((a.y+38)/CELL),0,GY-1);
+  for(let v=Math.max(0,y-1);v<=Math.min(GY-1,y+1);v++)for(let u=Math.max(0,x-1);u<=Math.min(GX-1,x+1);u++)for(let j=heads[v*GX+u];j!==-1;j=links[j])pair(a,balls[j]);
+  const k=y*GX+x;links[i]=heads[k];heads[k]=i;
+ }
+ for(const p of parts)p.light*=.978;
+}
+function frame(ms){
+ acc+=play?Math.min(.042,(ms-last)/1000):0;last=ms;const g=+$('gravity').value;while(acc>=DT){step(g);acc-=DT}
+ ctx.fillStyle='#151720';ctx.fillRect(0,0,W,H);ctx.save();ctx.scale(W/U,H/V);
+ ctx.strokeStyle='#ffe4a51d';ctx.lineWidth=1;ctx.beginPath();for(let x=20;x<U;x+=30){ctx.moveTo(x,0);ctx.lineTo(x,V)}for(let y=20;y<V;y+=30){ctx.moveTo(0,y);ctx.lineTo(U,y)}ctx.stroke();
+ ctx.font='11px monospace';ctx.textAlign='center';
+ for(const p of parts){
+  const c=colors[p.n%colors.length];ctx.strokeStyle=c;ctx.globalAlpha=p.type==='wall'?.31:.65+p.light*.35;ctx.lineWidth=p.r*2;ctx.lineCap='round';
+  if(p.ax===p.bx&&p.ay===p.by){ctx.fillStyle=c;ctx.beginPath();ctx.arc(p.ax,p.ay,p.r,0,TAU);ctx.fill()}else{ctx.beginPath();ctx.moveTo(p.ax,p.ay);ctx.lineTo(p.bx,p.by);ctx.stroke()}
+  ctx.globalAlpha=1;if(p.type==='lever'||p.type==='gate'){ctx.fillStyle='#ffe1b5';ctx.beginPath();ctx.arc(p.cx,p.cy,9,0,TAU);ctx.fill();ctx.fillStyle='#382f3d';ctx.beginPath();ctx.arc(p.cx,p.cy,4.5,0,TAU);ctx.fill()}
+  if(p.type==='bumper'||p.type==='ramp'){ctx.fillStyle='#e5d0b0';ctx.fillText(names[p.n],p.cx,p.cy+(p.type==='bumper'?29:18))}
+ }
+ for(let i=rings.length-1;i>=0;i--){const p=rings[i],age=now-p.t;if(age>.65){rings.splice(i,1);continue}ctx.globalAlpha=(1-age/.65)*.65;ctx.strokeStyle=colors[p.n%colors.length];ctx.lineWidth=1.3;ctx.beginPath();ctx.arc(p.x,p.y,6+age*49,0,TAU);ctx.stroke()}
+ ctx.globalAlpha=1;
+ for(const a of balls){ctx.strokeStyle=colors[a.ink]+'74';ctx.lineWidth=a.r*.83;ctx.beginPath();ctx.moveTo(a.x-a.vx*.062,a.y-a.vy*.062);ctx.lineTo(a.x,a.y);ctx.stroke();ctx.fillStyle=colors[a.ink];ctx.beginPath();ctx.arc(a.x,a.y,a.r,0,TAU);ctx.fill();ctx.fillStyle='#fff8e1';ctx.beginPath();ctx.arc(a.x-a.r*.27,a.y-a.r*.28,a.r*.26,0,TAU);ctx.fill()}
+ ctx.restore();readout.textContent=`${balls.length} MARBLES / ${voices} VOICES / D MINOR PENTATONIC / ${hits} STRIKES`;requestAnimationFrame(frame);
+}
+reset();new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: Circle contacts find the nearest point on a segment or another circle, correct overlap, and apply restitution impulses only when the surfaces approach. Lever impacts also apply angular impulse about its pivot. Harder strikes play louder synthesized notes from D minor pentatonic, with short envelopes and a maximum voice count. Fixed timesteps, a bucket broad phase and contact cooldowns keep the mechanics and sound bounded. -->
+</body></html>

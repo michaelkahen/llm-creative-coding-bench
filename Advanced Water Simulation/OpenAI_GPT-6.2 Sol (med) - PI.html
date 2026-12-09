@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pelagic Surface · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#85e6fe;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 02</div><h1>Pelagic Surface</h1><p>An illuminated shallow-water wave tank</p></div><div class="controls"><button id="rain" aria-pressed="true">Rain on</button><label>Wind <input id="wind" type="range" min="0" max="2" step=".05" value="1"></label></div></header>
+<div class="plate"><canvas id="view" aria-label="Pelagic Surface simulation"></canvas></div>
+<footer><p>PRESS OR DRAG TO DISPLACE WATER     ·     REFLECTING TANK BOUNDARIES</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const X=192,Y=116,N=X*Y, height=new Float32Array(N), velocity=new Float32Array(N), surface=new Float32Array(N), foam=new Float32Array(N);
+const tile=raster(X,Y), tctx=tile.getContext('2d'), pic=tctx.createImageData(X,Y), out=pic.data;
+const modes=Array.from({length:6},()=>{const a=Math.random()*TAU,k=.05+Math.random()*.15;return {x:Math.cos(a)*k,y:Math.sin(a)*k,a:.055+Math.random()*.12,w:.34+Math.random()*1.3,p:Math.random()*TAU,c:0,s:0}});
+const modesC=new Float32Array(N*modes.length),modesS=new Float32Array(modesC.length);
+for(let y=0;y<Y;y++)for(let x=0;x<X;x++)for(let j=0;j<modes.length;j++){const m=modes[j],k=(y*X+x)*modes.length+j,a=x*m.x+y*m.y+m.p;modesC[k]=m.a*Math.cos(a);modesS[k]=m.a*Math.sin(a)}
+let raining=true, down=false, now=0,next=.35,prior=-1,last=0,acc=0;
+$('rain').onclick=()=>{raining=!raining;$('rain').ariaPressed=raining;$('rain').textContent=raining?'Rain on':'Rain off'};
+function splash(x,y,r,power){
+ for(let j=Math.max(0,Math.floor(y-r));j<=Math.min(Y-1,y+r);j++)for(let i=Math.max(0,Math.floor(x-r));i<=Math.min(X-1,x+r);i++){
+  const d=((i-x)**2+(j-y)**2)/(r*r);if(d<1)velocity[j*X+i]+=power*(1-d)**2;
+ }
+}
+function disturb(e){const [x,y]=pointer(e);splash(x/W*(X-1),y/H*(Y-1),down?6:4,-.43)}
+canvas.onpointerdown=e=>{down=true;canvas.setPointerCapture(e.pointerId);disturb(e)};
+canvas.onpointermove=e=>{if(down&&e.timeStamp-prior>34){disturb(e);prior=e.timeStamp}};
+canvas.onpointerup=canvas.onpointercancel=()=>down=false;
+for(let i=0;i<9;i++)splash(Math.random()*X,Math.random()*Y,4+Math.random()*7,-.3-Math.random()*.3);
+function step(){
+ now+=1/60;
+ if(now>=next){if(raining)splash(6+Math.random()*(X-12),6+Math.random()*(Y-12),2+Math.random()*7,-.16-Math.random()*.64);next=now+.09+Math.random()*.48}
+ // Compute velocities from the old heights before changing any height. Mirrored edge samples reflect waves.
+ for(let j=0;j<Y;j++)for(let i=0;i<X;i++){
+  const k=j*X+i,c=height[k],lap=height[k-(i>0)]+height[k+(i<X-1)]+height[k-(j>0?X:0)]+height[k+(j<Y-1?X:0)]-4*c;
+  velocity[k]=clamp((velocity[k]+.24*lap-.0018*c)*.987,-1.6,1.6);
+  foam[k]=Math.max(foam[k]*.961,clamp((Math.abs(lap)-.11)*1.5,0,.76)*clamp(c+.48,0,1));
+ }
+ for(let i=0;i<N;i++)height[i]=clamp(height[i]+velocity[i],-2.6,2.6);
+}
+function frame(ms){
+ acc+=Math.min(.055,(ms-last)/1000);last=ms;while(acc>=1/60){step();acc-=1/60}
+ const wind=+$('wind').value, drift=.32*Math.sin(now*.091)+.24*Math.sin(now*.047);
+ for(const m of modes){const a=now*m.w+drift*(m.x+m.y)*16;m.c=Math.cos(a)*wind;m.s=Math.sin(a)*wind}
+ for(let i=0,k=0;i<N;i++){let h=height[i];for(const m of modes){h+=modesC[k]*m.c+modesS[k++]*m.s}surface[i]=h}
+ // Height gradients yield an approximate surface normal; grazing specular and curvature-driven foam catch light.
+ for(let y=0;y<Y;y++)for(let x=0;x<X;x++){
+  const i=y*X+x,k=i*4,h=surface[i],dx=(surface[i+(x<X-1)]-surface[i-(x>0)])*2.45,dy=(surface[i+(y<Y-1?X:0)]-surface[i-(y>0?X:0)])*2.45;
+  const n=1/Math.sqrt(1+dx*dx+dy*dy), incidence=clamp((.41*dx+.61*dy+.65)*n,0,1);
+  const spec=Math.max(0,(.28*dx+.35*dy+.85)*n)**19, shore=.45+.55*(1-y/Y), f=foam[i]*.44;
+  out[k]=5+incidence*20+spec*113+f*195;
+  out[k+1]=22+incidence*73*shore+spec*131+f*162+clamp(h,-.3,.6)*23;
+  out[k+2]=45+incidence*87+spec*131+f*132+clamp(h,-.3,.6)*32;out[k+3]=255;
+ }
+ tctx.putImageData(pic,0,0);ctx.drawImage(tile,0,0,W,H);
+ readout.textContent=`${X}×${Y} CELLS / ${raining?'ACTIVE RAIN':'CALM TANK'}`;requestAnimationFrame(frame);
+}
+new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: A discrete Laplacian accelerates each cell toward its neighbors, and a separate velocity pass keeps the update order independent. A fixed step with a propagation coefficient below the 2D stability limit, velocity damping, and bounded impulses prevents buildup. Rain injects randomly timed local disturbances, and six randomly oriented wave modes add slow wind drift. The 192×116 grid supplies both gradient-based reflection and curvature foam before the raster is smoothly enlarged. -->
+</body></html>

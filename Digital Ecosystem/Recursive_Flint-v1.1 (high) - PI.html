@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Digital Ecosystem</title>
+<style>
+  body { margin:0; background:#02030a; display:flex; flex-direction:column; align-items:center; color:#cfe; font-family:sans-serif; }
+  canvas { display:block; background:#010208; cursor:crosshair; }
+  #stats { position:fixed; top:8px; left:8px; color:#9cf; font-size:12px; background:rgba(0,0,0,.4); padding:6px 10px; border-radius:6px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="stats">population: 0 &middot; generation: 0</div>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var MAXPOP = 150;
+  var dt = 1 / 60;
+
+  // creature storage (typed arrays)
+  var n = 0; // count of creatures ever born
+  var x = new Float32Array(MAXPOP), y = new Float32Array(MAXPOP);
+  var vx = new Float32Array(MAXPOP), vy = new Float32Array(MAXPOP);
+  var en = new Float32Array(MAXPOP);
+  var spd = new Float32Array(MAXPOP), sense = new Float32Array(MAXPOP), size = new Float32Array(MAXPOP);
+  var hd = new Float32Array(MAXPOP);
+  var alive = new Uint8Array(MAXPOP);
+  var generation = 0;
+
+  // food
+  var foodX = [], foodY = [];
+  var EXTINCT_AT = 0; // timestamp to show extinction message
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function countAlive() { var c = 0; for (var i = 0; i < n; i++) if (alive[i]) c++; return c; }
+
+  function spawnCreature(x0, y0, genome) {
+    if (countAlive() >= MAXPOP) return -1;
+    var i = n++;
+    alive[i] = 1;
+    x[i] = x0; y[i] = y0;
+    vx[i] = 0; vy[i] = 0;
+    en[i] = rand(2, 4);
+    spd[i] = genome.s; sense[i] = genome.c; size[i] = genome.w;
+    hd[i] = rand(0, Math.PI * 2);
+    return i;
+  }
+  function mutateGenome(g) {
+    return {
+      s: clamp(g.s + rand(-0.4, 0.4), 0.5, 3),
+      c: clamp(g.c + rand(-0.4, 0.4), 1, 6),
+      w: clamp(g.w + rand(-0.4, 0.4), 0.5, 3)
+    };
+  }
+  function reproduce(i) {
+    var child = spawnCreature(x[i] + rand(-10, 10), y[i] + rand(-10, 10), mutateGenome({ s: spd[i], c: sense[i], w: size[i] }));
+    if (child >= 0) { generation++; alive[child] = 1; en[child] = rand(2, 4); }
+  }
+
+  // initial population
+  for (var i0 = 0; i0 < 40; i0++) {
+    var j0 = spawnCreature(rand(0, 800), rand(0, 450), { s: rand(0.8, 1.6), c: rand(40, 90), w: rand(4, 10) });
+  }
+  function spawnFood() {
+    if (foodX.length > 40) return;
+    foodX.push(rand(0, 800)); foodY.push(rand(0, 450));
+  }
+  for (var f0 = 0; f0 < 8; f0++) spawnFood();
+
+  function findNearestFood(ax, ay, r) {
+    var best = -1, bd = r * r;
+    for (var f = 0; f < foodX.length; f++) {
+      var dx = foodX[f] - ax, dy = foodY[f] - ay;
+      var d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = f; }
+    }
+    return best;
+  }
+
+  // steering: desired velocity - current velocity, capped by max force
+  function stepCreatures() {
+    for (var i = 0; i < n; i++) {
+      if (!alive[i]) continue;
+      var ax = x[i], ay = y[i];
+      var r = sense[i] * 2;
+      var fi = findNearestFood(ax, ay, r);
+      var desired;
+      if (fi >= 0) {
+        desired = { x: (foodX[fi] - ax) / Math.max(1e-3, Math.hypot(foodX[fi] - ax, foodY[fi] - ay)), y: (foodY[fi] - ay) / Math.max(1e-3, Math.hypot(foodX[fi] - ax, foodY[fi] - ay)) };
+      } else {
+        // wander: random heading offset
+        var off = rand(-0.6, 0.6);
+        desired = { x: Math.cos(hd[i] + off) * 0.5, y: Math.sin(hd[i] + off) * 0.5 };
+      }
+      // cap desired speed by genome speed
+      var ds = Math.hypot(desired.x, desired.y);
+      if (ds > spd[i]) { desired.x = desired.x / ds * spd[i]; desired.y = desired.y / ds * spd[i]; }
+      // force = desired - current, capped
+      var fx = desired.x - vx[i], fy = desired.y - vy[i];
+      var fmax = 2.5;
+      var fl = Math.hypot(fx, fy);
+      if (fl > fmax) { fx = fx / fl * fmax; fy = fy / fl * fmax; }
+      vx[i] += fx * dt;
+      vy[i] += fy * dt;
+      // integrate
+      x[i] += vx[i] * dt;
+      y[i] += vy[i] * dt;
+      // energy: drain over time, harvest when on food
+      var cost = spd[i] * size[i] * 0.03 * dt;
+      var ate = 0;
+      for (var f2 = 0; f2 < foodX.length; f2++) {
+        var dx2 = x[i] - foodX[f2], dy2 = y[i] - foodY[f2];
+        if (dx2 * dx2 + dy2 * dy2 < 25 * 25) { ate = 1; foodX.splice(f2, 1); foodY.splice(f2, 1); break; }
+      }
+      en[i] += (ate ? 1 : 0) - cost;
+      // death
+      if (en[i] <= 0) alive[i] = 0;
+      // reproduction
+      if (en[i] > 6 && countAlive() < MAXPOP) reproduce(i);
+    }
+  }
+
+  // simple predation: larger creatures eat smaller ones on contact
+  function predEat() {
+    for (var i = 0; i < n; i++) {
+      if (!alive[i]) continue;
+      for (var j = i + 1; j < n; j++) {
+        if (!alive[j]) continue;
+        var dx = x[i] - x[j], dy = y[i] - y[j];
+        var d = Math.hypot(dx, dy);
+        if (d < (size[i] + size[j]) * 0.7 && size[j] > size[i] * 1.3) { alive[j] = 0; en[i] += size[i] * 2; }
+        else if (d < (size[i] + size[j]) * 0.7 && size[i] > size[j] * 1.3) { alive[i] = 0; en[j] += size[j] * 2; }
+      }
+    }
+  }
+
+  // ---- render ----
+  function render() {
+    var img = ctx.createImageData(800, 450);
+    var d = img.data;
+    for (var yy = 0; yy < 450; yy++) for (var xx = 0; xx < 800; xx++) { d[(yy * 800 + xx) * 4] = 2; d[(yy * 800 + xx) * 4 + 1] = 4; d[(yy * 800 + xx) * 4 + 2] = 10; d[(yy * 800 + xx) * 4 + 3] = 255; }
+    ctx.putImageData(img, 0, 0);
+    // food
+    ctx.fillStyle = '#ff0';
+    for (var f = 0; f < foodX.length; f++) { ctx.beginPath(); ctx.arc(foodX[f], foodY[f], 3, 0, Math.PI * 2); ctx.fill(); }
+    // creatures
+    for (var i2 = 0; i2 < n; i2++) {
+      if (!alive[i2]) continue;
+      var r = size[i2] * 9;
+      var hue = (spd[i2] * 60) % 360;
+      ctx.fillStyle = 'hsl(' + hue + ',70%,60%)';
+      ctx.beginPath();
+      ctx.arc(x[i2], y[i2], r, 0, Math.PI * 2);
+      ctx.fill();
+      // direction indicator
+      ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+      ctx.beginPath();
+      ctx.moveTo(x[i2], y[i2]);
+      ctx.lineTo(x[i2] + Math.cos(hd[i2]) * r * 1.5, y[i2] + Math.sin(hd[i2]) * r * 1.5);
+      ctx.stroke();
+    }
+  }
+
+  function updateStats() {
+    var c = countAlive();
+    var sumS = 0, sumC = 0, sumW = 0, cnt = 0;
+    for (var i = 0; i < n; i++) if (alive[i]) { sumS += spd[i]; sumC += sense[i]; sumW += size[i]; cnt++; }
+    var s = 'population: ' + c + ' &middot; generation: ' + generation;
+    if (c > 0) s += ' &middot; avg speed: ' + (sumS / cnt).toFixed(2) + ' avg sense: ' + (sumC / cnt).toFixed(1) + ' avg size: ' + (sumW / cnt).toFixed(1);
+    if (c === 0) s += ' &middot; population extinct';
+    document.getElementById('stats').textContent = s;
+  }
+
+  // main loop with a loose frame limiter (capped dt)
+  var last = 0;
+  function frame(now) {
+    var dt = Math.min(0.05, (now - last) / 1000 || 0);
+    last = now;
+    stepCreatures();
+    predEat();
+    // periodic food spawn
+    if (Math.random() < dt * 0.5) spawnFood();
+    render();
+    updateStats();
+    requestAnimationFrame(frame);
+  }
+  canvas.width = 800; canvas.height = 450;
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

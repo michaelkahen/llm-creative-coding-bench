@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Advanced Water Simulation</title>
+<style>
+  body { margin:0; background:#02030a; display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; color:#cfe; font-family:sans-serif; }
+  canvas { display:block; background:#01020a; cursor:crosshair; }
+  .hint { position:fixed; bottom:6px; left:0; right:0; text-align:center; color:#556; font-size:12px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint">click / drag on the water to inject a disturbance</div>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+
+  // ---------------- grid resolution (simulation is low-res, upscaled) ----------------
+  var GW = 140, GH = 80;                 // ~100x80 simulation cells (>= 100x100 guideline)
+  var CELL = 1.0;                       // world units per cell (for the Laplacian)
+
+  // ---------------- state (all typed arrays) ----------------
+  var h = new Float32Array(GW * GH);   // height field
+  var v = new Float32Array(GW * GH);   // velocity per cell
+  var foam = new Float32Array(GW * GH);
+
+  // 4 independent travelling-wave components (sine/gerstner-style layers)
+  var comps = [];
+  function makeComp() {
+    var dir = Math.random() * Math.PI * 2;
+    var fx = Math.cos(dir), fy = Math.sin(dir);
+    if (Math.abs(fx) < 0.2) fx = 1;
+    if (Math.abs(fy) < 0.2) fy = 1;
+    return {
+      amp: 0.15 + Math.random() * 0.25,
+      freq: 0.02 + Math.random() * 0.05,
+      phase: Math.random() * Math.PI * 2,
+      fx: fx, fy: fy
+    };
+  }
+  for (var k = 0; k < 4; k++) comps.push(makeComp());
+
+  // initialize with the travelling components + small random base height
+  for (var i = 0; i < GW * GH; i++) h[i] = (Math.random() - 0.5) * 0.2;
+  comps.forEach(function (cp) {
+    for (var y = 0; y < GH; y++) {
+      for (var x = 0; x < GW; x++) {
+        var idx = y * GW + x;
+        h[idx] += cp.amp * Math.sin(2 * Math.PI * (cp.freq * (x * cp.fx + y * cp.fy) + cp.phase));
+      }
+    }
+  });
+
+  // wind: slowly drifting bias
+  var windX = 0, windY = 0;
+  function driftWind() { windX += (Math.random() - 0.5) * 0.002; windY += (Math.random() - 0.5) * 0.002; }
+
+  // ---------------- physics parameters ----------------
+  var K = 0.9;        // wave equation coefficient (accel = -K * Laplacian)
+  var DAMP = 0.6;    // velocity damping per second
+  var DT = 1 / 60;
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  // one wave-equation step (semi-implicit Euler for velocity, then integrate height)
+  function step() {
+    // Laplacian of the height field (5-point stencil), written into a scratch buffer
+    var s = scratch;
+    s.set(h);
+    for (var yy = 1; yy < GH - 1; yy++) {
+      for (var xx = 1; xx < GW - 1; xx++) {
+        var i = yy * GW + xx;
+        s[i] = (s[i - GW] + s[i + GW] + s[i - 1] + s[i + 1] - 4 * s[i]) / (CELL * CELL);
+      }
+    }
+    for (var j = 0; j < GW * GH; j++) {
+      // a = -K * lap ; v += a*dt ; h += v*dt ; damp velocity
+      var a = -K * s[j];
+      v[j] += a * DT;
+      h[j] += v[j] * DT;
+      v[j] *= Math.exp(-DAMP * DT);
+      // numerical safety
+      h[j] = clamp(h[j], -1, 1);
+      v[j] = clamp(v[j], -4, 4);
+    }
+  }
+  var scratch = new Float32Array(GW * GH);
+
+  // ---------------- random disturbances ("rains"/"wind gusts") ----------------
+  var disturbTimer = 0;
+  function disturb() {
+    var idx = Math.floor(Math.random() * (GW * GH));
+    h[idx] += (Math.random() - 0.5) * 0.5;
+    v[idx] += (windX * 0.5 + windY * 0.5) * 0.2;
+    // mark foam where velocity spikes
+    foam[idx] = 1;
+  }
+  function autoDisturb() {
+    disturbTimer--;
+    if (disturbTimer <= 0) { disturb(); disturbTimer = 30 + Math.floor(Math.random() * 40); }
+  }
+
+  // ---------------- interaction: click / drag injects at pointer ----------------
+  function cellFromEvent(ev) {
+    var rect = canvas.getBoundingClientRect();
+    var x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+    var gx = Math.floor(x / (rect.width / GW));
+    var gy = Math.floor(y / (rect.height / GH));
+    if (gx < 0 || gy < 0 || gx >= GW || gy >= GH) return -1;
+    return gy * GW + gx;
+  }
+  var pointerDown = false;
+  canvas.addEventListener('pointerdown', function (ev) { pointerDown = true; var idx = cellFromEvent(ev); if (idx >= 0) { h[idx] += 0.6; v[idx] += 0.5; foam[idx] = 1; } });
+  canvas.addEventListener('pointermove', function (ev) { if (pointerDown) { var idx = cellFromEvent(ev); if (idx >= 0) { h[idx] += 0.25; v[idx] += 0.3; foam[idx] = 1; } } });
+  canvas.addEventListener('pointerup', function () { pointerDown = false; });
+
+  // ---------------- rendering: shading from height gradient + foam ----------------
+  var outW = 480, outH = 274;
+  var offCtx = document.createElement('canvas').getContext('2d');
+  var img = offCtx.createImageData(GW, GH);
+  var data = img.data;
+  var L = Math.hypot(0.4, -1, 0.3); var lx = 0.4 / L, ly = -1 / L, lz = 0.3 / L;
+
+  function render() {
+    // shade + color from local height gradient (light from direction L)
+    for (var yy2 = 0; yy2 < GH; yy2++) {
+      for (var xx2 = 0; xx2 < GW; xx2++) {
+        var i2 = yy2 * GW + xx2;
+        var hL = h[i2], hR = h[i2 + 1], hU = h[i2 + GW], hD = h[i2 - GW];
+        var gx = (hR - hL) / (2 * CELL), gy = (hU - hD) / (2 * CELL);
+        var shade = clamp(0.5 + 0.5 * (gx * lx + gy * ly), 0, 1);
+        var t = clamp(hL, 0, 1);
+        // color gradient: deep blue -> lighter -> foam white
+        var r = Math.round(20 + (180 - 20) * t * shade);
+        var g = Math.round(50 + (225 - 50) * t * shade);
+        var b = Math.round(120 + (255 - 120) * t * shade);
+        var o = i2 * 4;
+        if (foam[i2] > 0.5) { r = 235; g = 245; b = 255; }
+        data[o] = r; data[o + 1] = g; data[o + 2] = b; data[o + 3] = 255;
+      }
+    }
+    // decay foam
+    for (var f = 0; f < GW * GH; f++) if (foam[f] > 0) foam[f] *= 0.95;
+    // sync offscreen canvas
+    offCtx.putImageData(img, 0, 0);
+    // upscale with smoothing to fill the displayed canvas
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = outW * dpr; canvas.height = outH * dpr;
+    canvas.style.width = outW + 'px'; canvas.style.height = outH + 'px';
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(offCtx.canvas, 0, 0, outW, outH);
+  }
+
+  function resize() {
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = window.innerWidth * dpr;
+    canvas.height = window.innerHeight * dpr;
+    outW = window.innerWidth; outH = window.innerHeight;
+    canvas.style.width = window.innerWidth + 'px';
+    canvas.style.height = window.innerHeight + 'px';
+    // recreate offscreen buffer to the simulation grid resolution
+    offCtx.canvas.width = GW; offCtx.canvas.height = GH;
+    img = offCtx.createImageData(GW, GH);
+    data = img.data;
+  }
+
+  function loop() {
+    driftWind();
+    autoDisturb();
+    // a few fixed substeps per frame for stability
+    step(); step();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Recursive Portal Raycaster</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04060a; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #view { display: block; width: 100vw; height: 100vh; cursor: crosshair;
+    image-rendering: auto; }
+  #overlay { position: fixed; left: 16px; top: 14px; color: #8fb8d8; font-size: 11px;
+    line-height: 1.9; letter-spacing: 0.06em; pointer-events: none;
+    user-select: none; text-shadow: 0 1px 6px #000; }
+  #overlay b { color: #d8f0ff; letter-spacing: 0.16em; font-weight: 600; }
+  #overlay .k { color: #3d5c74; }
+  #overlay .v { color: #83d9c8; }
+  #hint { position: fixed; left: 16px; bottom: 14px; color: #33506a; font-size: 10px;
+    letter-spacing: 0.14em; pointer-events: none; user-select: none; }
+  #hint kbd { color: #6d93b3; font-family: inherit; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 52%,
+                rgba(0,2,6,0.72) 100%); }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="vig"></div>
+<div id="overlay">
+  <div><b>RECURSIVE PORTALS</b></div>
+  <div>depth <span class="v" id="oDepth">—</span> ·
+       pos <span class="v" id="oPos">—</span></div>
+  <div class="k" id="oFps">fps —</div>
+</div>
+<div id="hint">
+  <kbd>W A S D</kbd> move · <kbd>&larr; &rarr;</kbd> / <kbd>Q E</kbd> turn ·
+  <kbd>click</kbd> mouse-look · <kbd>R</kbd> reset
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   RECURSIVE PORTAL RAYCASTER
+   ---------------------------------------------------------------------------
+   DDA.  For every screen column we build a ray  dir + plane * camX  and walk it
+   with the classic DDA grid traversal: at each step we compare the distance to
+   the next x grid line against the next y grid line, take the smaller one and
+   advance one cell. That yields exactly the cells the ray passes through, with
+   no sampling error. `sideDistX - deltaDistX` is the ray parameter at the moment
+   it crossed into the current cell, which gives the perpendicular distance
+   (fisheye-free because the ray parameter already includes the 1/|rayDir|
+   projection along the view axis).
+
+   PORTALS.  A portal is a wall cell carrying a room-facing normal. When a ray
+   hits one we accumulate the perpendicular distance it travelled, take the hit
+   point on the portal plane, and map both the point and the direction into the
+   partner portal's frame:
+
+       cN = (p - posA).nA ;  cT = (p - posA).tA
+       p' = posB + cN * nB + cT * tB          (positions: normal preserved)
+       v' =      -cN * nB + cT * tB          (directions: normal flipped)
+
+   Directions are reflected across the portal plane, which is exactly the portal
+   contract: what goes in comes out of the other side. Because the same linear
+   map is applied to the camera plane, the screen-column -> ray mapping is still
+   valid, so a single ray can simply keep walking in the new frame. Traversal is
+   bounded by MAX_DEPTH (4) and MAX_DIST, so two mutually facing portals cannot
+   recurse forever — past the limit the portal is drawn as a solid rim.
+
+   PLAYER.  Movement uses the same transform when the player steps into a portal
+   cell: position, view direction, camera plane and velocity are all mapped, so
+   momentum and heading are preserved. A short cooldown plus a small offset out
+   of the destination portal prevents teleport ping-pong on the frame of arrival.
+   =========================================================================== */
+
+const canvas = document.getElementById('view');
+const ctx = canvas.getContext('2d', { alpha: false });
+const oDepth = document.getElementById('oDepth');
+const oPos = document.getElementById('oPos');
+const oFps = document.getElementById('oFps');
+
+/* ------------------------------------------------------------------- maze */
+const MW = 27, MH = 27;
+const grid = new Uint8Array(MW * MH);   // 0 floor, 1 wall, 2 portal
+let portalA = null, portalB = null;
+
+function shuffle4(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = (Math.random() * (i + 1)) | 0;
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+function generateMaze() {
+  grid.fill(1);
+
+  // Recursive backtracker on odd lattice cells (guarantees full connectivity).
+  const stack = [[1, 1]];
+  grid[1 * MW + 1] = 0;
+  const dirs = [[2, 0], [-2, 0], [0, 2], [0, -2]];
+
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const x = cur[0], y = cur[1];
+    const d = shuffle4(dirs.slice());
+    let moved = false;
+    for (let i = 0; i < 4; i++) {
+      const nx = x + d[i][0], ny = y + d[i][1];
+      if (nx <= 0 || ny <= 0 || nx >= MW - 1 || ny >= MH - 1) continue;
+      if (grid[ny * MW + nx] === 0) continue;
+      grid[(y + d[i][1] / 2) * MW + (x + d[i][0] / 2)] = 0;
+      grid[ny * MW + nx] = 0;
+      stack.push([nx, ny]);
+      moved = true;
+      break;
+    }
+    if (!moved) stack.pop();
+  }
+
+  // Knock some walls out to create loops and a couple of open "rooms".
+  for (let i = 0; i < 90; i++) {
+    const x = 1 + ((Math.random() * (MW - 2)) | 0);
+    const y = 1 + ((Math.random() * (MH - 2)) | 0);
+    grid[y * MW + x] = 0;
+  }
+  // A deliberate room in the north-east so the maze has a landmark.
+  for (let y = 4; y <= 8; y++) {
+    for (let x = MW - 10; x <= MW - 4; x++) grid[y * MW + x] = 0;
+  }
+
+  // --- carve the long portal corridor ------------------------------------
+  const row = 13;                      // odd row -> aligns with the lattice
+  for (let x = 4; x <= MW - 5; x++) grid[row * MW + x] = 0;
+  // keep the corridor walls intact above/below for a clean sight line
+  for (let x = 4; x <= MW - 5; x++) {
+    if (row - 1 > 0) grid[(row - 1) * MW + x] = 1;
+    if (row + 1 < MH - 1) grid[(row + 1) * MW + x] = 1;
+  }
+  // punch two side openings so the corridor is part of the maze
+  grid[(row) * MW + 8] = 0;
+  grid[(row - 1) * MW + 8] = 0;
+  grid[(row) * MW + 19] = 0;
+  grid[(row + 1) * MW + 19] = 0;
+
+  // --- portals -----------------------------------------------------------
+  // A sits on the west end of the corridor, its room normal points east.
+  const ax = 3, ay = row;
+  const bx = MW - 4, by = row;
+  grid[ay * MW + ax] = 2;
+  grid[by * MW + bx] = 2;
+
+  portalA = {
+    cx: ax, cy: ay,
+    nx: 1, ny: 0,                       // room-side normal (into the corridor)
+    px: ax + 1.0, py: ay + 0.5          // plane position (the east face)
+  };
+  portalB = {
+    cx: bx, cy: by,
+    nx: -1, ny: 0,
+    px: bx, py: by + 0.5                // west face of the east portal
+  };
+}
+
+/* ---------------------------------------------------------------- camera */
+const MAX_DEPTH = 4;
+const MAX_DIST = 46;
+const FOV_PLANE = 0.72;
+
+const player = {
+  x: 8.5, y: 13.5,
+  dx: -1, dy: 0,
+  planeX: 0, planeY: -FOV_PLANE,
+  vx: 0, vy: 0,
+  cooldown: 0,
+  bob: 0
+};
+
+function resetPlayer() {
+  player.x = 8.5; player.y = 13.5;
+  player.dx = -1; player.dy = 0;
+  player.planeX = 0; player.planeY = -FOV_PLANE;
+  player.cooldown = 0.35;
+  player.vx = 0; player.vy = 0;
+}
+
+/* ------------------------------------------------------------- portal math */
+/* Scratch values used by the transforms (no allocation in the ray loop). */
+let tPX = 0, tPY = 0, tDX = 0, tDY = 0;
+
+function transformPointPair(pxIn, pyIn, src, dst) {
+  const rx = pxIn - src.px, ry = pyIn - src.py;
+  const cN = rx * src.nx + ry * src.ny;
+  const cT = rx * -src.ny + ry * src.nx;
+  tPX = dst.px + cN * dst.nx + cT * -dst.ny;
+  tPY = dst.py + cN * dst.ny + cT * dst.nx;
+}
+
+function transformDirPair(vxIn, vyIn, src, dst) {
+  const cN = vxIn * src.nx + vyIn * src.ny;
+  const cT = vxIn * -src.ny + vyIn * src.nx;
+  tDX = -cN * dst.nx + cT * -dst.ny;
+  tDY = -cN * dst.ny + cT * dst.nx;
+}
+
+/* --------------------------------------------------------------- raytracer */
+const R = { dist: 0, side: 0, wallX: 0, type: 0, depth: 0, passthrough: 0 };
+
+function traceRay(rdx0, rdy0) {
+  let rx = player.x, ry = player.y;
+  let rdx = rdx0, rdy = rdy0;
+  let travel = 0;
+  let depth = 0;
+
+  for (;;) {
+    let mapX = Math.floor(rx);
+    let mapY = Math.floor(ry);
+
+    const deltaX = rdx === 0 ? 1e30 : Math.abs(1 / rdx);
+    const deltaY = rdy === 0 ? 1e30 : Math.abs(1 / rdy);
+
+    let stepX, stepY, sideDistX, sideDistY;
+    if (rdx < 0) { stepX = -1; sideDistX = (rx - mapX) * deltaX; }
+    else { stepX = 1; sideDistX = (mapX + 1 - rx) * deltaX; }
+    if (rdy < 0) { stepY = -1; sideDistY = (ry - mapY) * deltaY; }
+    else { stepY = 1; sideDistY = (mapY + 1 - ry) * deltaY; }
+
+    let side = 0;
+    let cell = 0;
+    let guard = 0;
+    let hitX = 0, hitY = 0;
+
+    while (guard++ < 220) {
+      if (sideDistX < sideDistY) {
+        sideDistX += deltaX; mapX += stepX; side = 0;
+      } else {
+        sideDistY += deltaY; mapY += stepY; side = 1;
+      }
+      if (mapX < 0 || mapY < 0 || mapX >= MW || mapY >= MH) { cell = 3; break; }
+      const c = grid[mapY * MW + mapX];
+      if (c !== 0) { cell = c; break; }
+    }
+
+    // perpendicular distance to the cell boundary we just crossed
+    const perp = side === 0
+      ? (mapX - rx + (1 - stepX) / 2) / rdx
+      : (mapY - ry + (1 - stepY) / 2) / rdy;
+
+    if (cell === 2 && depth < MAX_DEPTH && travel + perp < MAX_DIST) {
+      // ---- continue the ray through the portal -------------------------
+      travel += perp;
+      hitX = rx + rdx * perp;
+      hitY = ry + rdy * perp;
+
+      let src, dst;
+      if (mapX === portalA.cx && mapY === portalA.cy) { src = portalA; dst = portalB; }
+      else { src = portalB; dst = portalA; }
+
+      transformPointPair(hitX, hitY, src, dst);
+      let nx2 = tPX, ny2 = tPY;
+      transformDirPair(rdx, rdy, src, dst);
+      let ndx = tDX, ndy = tDY;
+
+      // nudge the new origin just off the destination plane
+      nx2 += dst.nx * 0.02;
+      ny2 += dst.ny * 0.02;
+
+      rx = nx2; ry = ny2; rdx = ndx; rdy = ndy;
+      depth++;
+      continue;
+    }
+
+    // ---- terminate: wall, portal-at-max-depth, or void ------------------
+    R.dist = Math.max(0.05, travel + perp);
+    R.side = side;
+    R.type = cell === 2 ? 2 : (cell === 3 ? 3 : 1);
+    R.depth = depth;
+
+    // texture coordinate along the wall face (in the final frame)
+    const hx = rx + rdx * perp;
+    const hy = ry + rdy * perp;
+    R.wallX = side === 0 ? (hy - Math.floor(hy)) : (hx - Math.floor(hx));
+    return R;
+  }
+}
+
+/* -------------------------------------------------------------- rendering */
+let sceneCanvas = document.createElement('canvas');
+let sctx = sceneCanvas.getContext('2d');
+let vw = 0, vh = 0, dpr = 1;
+let sceneW = 480, sceneH = 300;
+
+/* minimap prerender */
+let mapCanvas = document.createElement('canvas');
+let mapCtx = mapCanvas.getContext('2d');
+const MAP_SCALE = 3;
+let mapDirty = true;
+
+function buildMinimap() {
+  mapCanvas.width = MW * MAP_SCALE;
+  mapCanvas.height = MH * MAP_SCALE;
+  mapCtx.clearRect(0, 0, mapCanvas.width, mapCanvas.height);
+  for (let y = 0; y < MH; y++) {
+    for (let x = 0; x < MW; x++) {
+      const c = grid[y * MW + x];
+      if (c === 0) {
+        mapCtx.fillStyle = 'rgba(24,34,46,0.55)';
+      } else if (c === 2) {
+        mapCtx.fillStyle = (x === portalA.cx && y === portalA.cy)
+          ? 'rgba(255,150,90,0.95)' : 'rgba(90,200,255,0.95)';
+      } else {
+        mapCtx.fillStyle = 'rgba(120,170,210,0.30)';
+      }
+      mapCtx.fillRect(x * MAP_SCALE, y * MAP_SCALE, MAP_SCALE, MAP_SCALE);
+    }
+  }
+  mapDirty = false;
+}
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  vw = window.innerWidth; vh = window.innerHeight;
+  canvas.width = Math.floor(vw * dpr);
+  canvas.height = Math.floor(vh * dpr);
+  canvas.style.width = vw + 'px';
+  canvas.style.height = vh + 'px';
+
+  // Internal render resolution: ~520 columns is plenty for a coherent view and
+  // keeps the per-column DDA cost low; the result is upscaled by the browser.
+  const targetCols = Math.min(560, Math.max(320, Math.floor(vw * 0.6)));
+  const aspect = vh / Math.max(1, vw);
+  sceneW = targetCols;
+  sceneH = Math.max(180, Math.round(targetCols * aspect));
+  sceneCanvas.width = sceneW;
+  sceneCanvas.height = sceneH;
+  sctx = sceneCanvas.getContext('2d', { alpha: false });
+  sctx.imageSmoothingEnabled = false;
+}
+
+/* --- wall colours: fog-tinted steel with a procedural brick modulation --- */
+function shadeWall(dist, side, wallX, type, depth) {
+  // fog toward the ambient darkness (exponential-ish)
+  const fog = Math.min(1, dist / 26);
+  const f2 = fog * fog;
+
+  if (type === 3) return [7, 9, 13];
+
+  if (type === 2) {
+    // the portal rim: a hot ring seen when recursion is exhausted
+    const rim = 0.55 + 0.45 * Math.sin(wallX * Math.PI * 4);
+    const r = 120 + 90 * rim, g = 40 + 40 * rim, b = 200 - 40 * rim;
+    return [r * (1 - f2 * 0.85) | 0, g * (1 - f2 * 0.85) | 0, b * (1 - f2 * 0.75) | 0];
+  }
+
+  // brick-ish bands along the wall face
+  const band = Math.sin(wallX * 26.0) * 0.5 + 0.5;
+  const course = Math.sin((wallX + depth) * 6.0) * 0.5 + 0.5;
+
+  let base = 96 + 26 * band + 10 * course;
+  if (side === 1) base *= 0.74;                 // y-side walls are darker
+  // cyan key light bounce from the portals
+  let r = base * 0.72;
+  let g = base * 0.86;
+  let b = base * 1.02;
+
+  r *= (1 - f2 * 0.92);
+  g *= (1 - f2 * 0.92);
+  b *= (1 - f2 * 0.88);
+
+  return [r | 0, g | 0, b | 0];
+}
+
+/* --- ceiling and floor are painted as two gradients, once per frame ------ */
+const ceilGrad = { g: null };
+
+function render() {
+  const w = sceneW, h = sceneH;
+  const halfH = h * 0.5;
+  const horizon = halfH + Math.sin(player.bob) * 2.2;
+
+  // sky/ceiling + floor base
+  const cg = sctx.createLinearGradient(0, 0, 0, horizon);
+  cg.addColorStop(0, '#04060a');
+  cg.addColorStop(1, '#0d1520');
+  sctx.fillStyle = cg;
+  sctx.fillRect(0, 0, w, horizon);
+
+  const fg = sctx.createLinearGradient(0, horizon, 0, h);
+  fg.addColorStop(0, '#101820');
+  fg.addColorStop(1, '#05080d');
+  sctx.fillStyle = fg;
+  sctx.fillRect(0, horizon, w, h - horizon);
+
+  // subtle floor grid, drawn as horizontal fading lines (cheap depth cue)
+  for (let k = 1; k <= 8; k++) {
+    const yy = horizon + (h - horizon) * (k * k) / 72;
+    sctx.fillStyle = 'rgba(90,150,190,' + (0.05 * (1 - k / 9)).toFixed(3) + ')';
+    sctx.fillRect(0, yy, w, 1);
+  }
+
+  let maxDepthSeen = 0;
+
+  // --- columns -----------------------------------------------------------
+  for (let col = 0; col < w; col++) {
+    // camX in [-1,1] maps to the camera plane
+    const camX = (2 * col) / (w - 1) - 1;
+    const rdx = player.dx + player.planeX * camX;
+    const rdy = player.dy + player.planeY * camX;
+
+    traceRay(rdx, rdy);
+    if (R.depth > maxDepthSeen) maxDepthSeen = R.depth;
+
+    // wall height from the perpendicular distance (no fisheye distortion)
+    const lineH = h / R.dist;
+    let drawStart = horizon - lineH * 0.5;
+    let drawEnd = horizon + lineH * 0.5;
+    if (drawStart < 0) drawStart = 0;
+    if (drawEnd > h) drawEnd = h;
+
+    const c = shadeWall(R.dist, R.side, R.wallX, R.type, R.depth);
+    sctx.fillStyle = 'rgb(' + c[0] + ',' + c[1] + ',' + c[2] + ')';
+    sctx.fillRect(col, drawStart, 1, drawEnd - drawStart);
+
+    // lit edge at the top and a shadow at the foot of each slice
+    sctx.fillStyle = 'rgba(210,240,255,0.055)';
+    sctx.fillRect(col, drawStart, 1, Math.min(2, lineH * 0.06));
+    sctx.fillStyle = 'rgba(0,0,0,0.22)';
+    sctx.fillRect(col, drawEnd - Math.min(3, lineH * 0.08), 1,
+                  Math.min(3, lineH * 0.08));
+  }
+
+  // --- blit scene, upscaled ---------------------------------------------
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(sceneCanvas, 0, 0, canvas.width, canvas.height);
+
+  // --- portal glow tint around the crosshair when close to a doorway ----
+  drawMinimap();
+  drawCrosshair();
+
+  return maxDepthSeen;
+}
+
+function drawCrosshair() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const cx = canvas.width * 0.5, cy = canvas.height * 0.5;
+  ctx.strokeStyle = 'rgba(150,220,255,0.22)';
+  ctx.lineWidth = 1 * dpr;
+  ctx.beginPath();
+  ctx.moveTo(cx - 7 * dpr, cy); ctx.lineTo(cx - 2 * dpr, cy);
+  ctx.moveTo(cx + 2 * dpr, cy); ctx.lineTo(cx + 7 * dpr, cy);
+  ctx.stroke();
+}
+
+function drawMinimap() {
+  if (mapDirty) buildMinimap();
+  const M = MAP_SCALE * dpr;
+  const pad = 14 * dpr;
+  const mw = MW * M, mh = MH * M;
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // backing panel
+  ctx.fillStyle = 'rgba(4,8,12,0.62)';
+  ctx.fillRect(canvas.width - mw - pad - 6 * dpr, pad - 6 * dpr,
+               mw + 12 * dpr, mh + 12 * dpr);
+  ctx.strokeStyle = 'rgba(110,160,200,0.22)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(canvas.width - mw - pad - 6 * dpr, pad - 6 * dpr,
+                 mw + 12 * dpr, mh + 12 * dpr);
+
+  ctx.globalAlpha = 0.95;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(mapCanvas, canvas.width - mw - pad, pad, mw, mh);
+  ctx.globalAlpha = 1;
+
+  // player marker
+  const px = canvas.width - mw - pad + player.x * M;
+  const py = pad + player.y * M;
+  ctx.fillStyle = 'rgba(255,240,180,1)';
+  ctx.beginPath();
+  ctx.arc(px, py, 2.4 * dpr, 0, 6.2831853);
+  ctx.fill();
+
+  // facing direction
+  ctx.strokeStyle = 'rgba(255,240,180,0.85)';
+  ctx.lineWidth = 1.4 * dpr;
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.lineTo(px + player.dx * 9 * dpr, py + player.dy * 9 * dpr);
+  ctx.stroke();
+}
+
+/* ------------------------------------------------------------- player move */
+function cellAt(x, y) {
+  const cx = Math.floor(x), cy = Math.floor(y);
+  if (cx < 0 || cy < 0 || cx >= MW || cy >= MH) return 1;
+  return grid[cy * MW + cx];
+}
+
+function blocked(x, y) {
+  // radius-aware test against the four cardinal offsets
+  const r = 0.22;
+  return cellAt(x - r, y) === 1 || cellAt(x + r, y) === 1 ||
+         cellAt(x, y - r) === 1 || cellAt(x, y + r) === 1;
+}
+
+function tryTeleport(nx, ny) {
+  const cx = Math.floor(nx), cy = Math.floor(ny);
+  if (cx < 0 || cy < 0 || cx >= MW || cy >= MH) return false;
+  if (grid[cy * MW + cx] !== 2) return false;
+  if (player.cooldown > 0) return false;
+
+  let src, dst;
+  if (cx === portalA.cx && cy === portalA.cy) { src = portalA; dst = portalB; }
+  else { src = portalB; dst = portalA; }
+
+  transformPointPair(player.x, player.y, src, dst);
+  const nxPos = tPX + dst.nx * 0.45;
+  const nyPos = tPY + dst.ny * 0.45;
+
+  transformDirPair(player.dx, player.dy, src, dst);
+  const ndx = tDX, ndy = tDY;
+  player.dx = ndx; player.dy = ndy;
+
+  transformDirPair(player.planeX, player.planeY, src, dst);
+  player.planeX = tDX; player.planeY = tDY;
+
+  transformDirPair(player.vx, player.vy, src, dst);
+  player.vx = tDX; player.vy = tDY;
+
+  player.x = nxPos;
+  player.y = nyPos;
+  player.cooldown = 0.30;
+  return true;
+}
+
+const keys = Object.create(null);
+window.addEventListener('keydown', (e) => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR') resetPlayer();
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space'].indexOf(e.code) >= 0) {
+    e.preventDefault();
+  }
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+/* optional mouse look (not required, but nice) */
+canvas.addEventListener('click', () => {
+  if (canvas.requestPointerLock) canvas.requestPointerLock();
+});
+document.addEventListener('mousemove', (e) => {
+  if (document.pointerLockElement !== canvas) return;
+  const sens = 0.0026;
+  rotate(e.movementX * sens);
+});
+document.addEventListener('pointerlockchange', () => {});
+
+function rotate(a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  const dx = player.dx, dy = player.dy;
+  player.dx = dx * c - dy * s;
+  player.dy = dx * s + dy * c;
+  const px2 = player.planeX, py2 = player.planeY;
+  player.planeX = px2 * c - py2 * s;
+  player.planeY = px2 * s + py2 * c;
+}
+
+function updatePlayer(dt) {
+  // --- turning -----------------------------------------------------------
+  let turn = 0;
+  if (keys['ArrowLeft'] || keys['KeyQ']) turn -= 1;
+  if (keys['ArrowRight'] || keys['KeyE']) turn += 1;
+  if (turn !== 0) rotate(turn * 2.3 * dt);
+
+  // --- movement ----------------------------------------------------------
+  const fwd = (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0)
+            - (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0);
+  const strafe = (keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0);
+
+  const speed = 3.1;    // cells per second
+  // camera-plane strafe keeps the movement perpendicular to the view
+  const wx = player.dx * fwd + (-player.dy) * strafe;
+  const wy = player.dy * fwd + (player.dx) * strafe;
+  let mx = wx * speed * dt;
+  let my = wy * speed * dt;
+
+  // walking bob
+  const moving = (fwd !== 0 || strafe !== 0);
+  player.bob += (moving ? 9.0 : 2.4) * dt;
+
+  if (player.cooldown > 0) player.cooldown -= dt;
+
+  // --- portal check before moving ----------------------------------------
+  if (!tryTeleport(player.x + mx, player.y + my)) {
+    // axis-separated sliding so we can strafe along walls
+    if (!blocked(player.x + mx, player.y)) player.x += mx;
+    else if (!blocked(player.x + Math.sign(mx) * 0.02, player.y)) player.x += Math.sign(mx) * 0.02;
+
+    if (!blocked(player.x, player.y + my)) player.y += my;
+    else if (!blocked(player.x, player.y + Math.sign(my) * 0.02)) player.y += Math.sign(my) * 0.02;
+  }
+
+  player.vx = mx / Math.max(dt, 1e-4);
+  player.vy = my / Math.max(dt, 1e-4);
+}
+
+/* ------------------------------------------------------------------- setup */
+generateMaze();
+mapDirty = true;
+resize();
+resetPlayer();
+
+window.addEventListener('resize', resize);
+
+/* -------------------------------------------------------------------- loop */
+let lastT = 0, fpsS = 60, hudT = 0, depthSeen = 0;
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.05) dt = 0.05;      // cap delta time (portal stability)
+  fpsS += (1 / Math.max(dt, 1e-4) - fpsS) * 0.06;
+
+  updatePlayer(dt);
+  depthSeen = render();
+
+  hudT += dt;
+  if (hudT > 0.2) {
+    hudT = 0;
+    oDepth.textContent = 'x' + depthSeen + ' / ' + MAX_DEPTH;
+    oPos.textContent = player.x.toFixed(1) + ', ' + player.y.toFixed(1);
+    oFps.textContent = 'fps ' + Math.round(fpsS) +
+      ' \u00b7 internal ' + sceneW + '\u00d7' + sceneH +
+      ' \u00b7 ' + MW + '\u00d7' + MH + ' maze';
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

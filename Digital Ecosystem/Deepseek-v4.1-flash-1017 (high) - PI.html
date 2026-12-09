@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Digital Ecosystem — rule-based digital organisms</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05080d; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #world { display: block; width: 100vw; height: 100vh; }
+  #stats {
+    position: fixed; left: 16px; top: 14px; color: #8fb6cc; font-size: 12px;
+    line-height: 1.8; pointer-events: none; user-select: none;
+    text-shadow: 0 1px 6px #000;
+  }
+  #stats b { color: #d6f0ff; letter-spacing: 0.07em; font-weight: 600; }
+  #stats .k { color: #3d637a; }
+  #stats .val { color: #a9e7c4; }
+  #extinct {
+    position: fixed; inset: 0; display: none; place-items: center;
+    color: #e2695f; font-size: 15px; letter-spacing: 0.35em;
+    text-transform: uppercase; pointer-events: none;
+    text-shadow: 0 0 24px rgba(220,70,60,0.5);
+  }
+  #tip { position: fixed; right: 16px; bottom: 14px; color: #2f4d60;
+    font-size: 11px; user-select: none; pointer-events: none; text-align: right;
+    line-height: 1.8; }
+  #tip span { color: #5d9ab5; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 55%,
+                rgba(0,3,6,0.6) 100%); }
+</style>
+</head>
+<body>
+<canvas id="world"></canvas>
+<div id="vig"></div>
+<div id="stats">
+  <div><b>DIGITAL ECOSYSTEM</b> <span class="k">· agent-based</span></div>
+  <div>population <span class="val" id="sPop">—</span>
+       <span class="k">· generation</span> <span class="val" id="sGen">—</span></div>
+  <div>avg speed <span class="val" id="sSpd">—</span>
+       <span class="k">· avg sense</span> <span class="val" id="sSense">—</span>
+       <span class="k">· avg size</span> <span class="val" id="sSize">—</span></div>
+  <div>food <span class="val" id="sFood">—</span>
+       <span class="k">· births</span> <span class="val" id="sBirth">—</span>
+       <span class="k">· deaths</span> <span class="val" id="sDeath">—</span></div>
+  <div>activity <span class="val" id="sState">—</span></div>
+</div>
+<div id="extinct">population extinct · reseeding</div>
+<div id="tip">
+  <div><span>click</span> drop a food clot &nbsp;·&nbsp; <span>space</span> pause</div>
+  <div><span>R</span> reseed &nbsp;·&nbsp; larger creatures predate smaller ones</div>
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   DIGITAL ECOSYSTEM
+   ---------------------------------------------------------------------------
+   Every creature is a tiny steering agent with a genome and an energy account.
+   All motion comes from Reynolds-style steering forces:
+
+        desired = normalize(target - pos) * genome.maxSpeed
+        steer   = desired - velocity                (a force)
+        steer   = clamp(steer, genome.maxForce)     (bounded acceleration)
+        vel    += steer * dt ;  pos += vel * dt
+
+   Behaviour is the sum of weighted behaviours:
+     - seek      : nearest food inside the sense radius
+     - flee      : any creature that is >1.25x bigger and within sense range
+     - wander    : a smoothly rotating desired heading when nothing is sensed
+
+   Energy drains at a rate that depends on size and on how hard the creature is
+   pushing (v/maxSpeed)^2, and is restored by eating food or, for big genomes,
+   by predating smaller creatures. At energy <= 0 the creature dies. Above the
+   reproduction threshold it pays a cost and spawns a mutated copy, so the
+   population is regulated by food supply rather than by a scripted curve.
+   =========================================================================== */
+
+const canvas = document.getElementById('world');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+const sPop = document.getElementById('sPop');
+const sGen = document.getElementById('sGen');
+const sSpd = document.getElementById('sSpd');
+const sSense = document.getElementById('sSense');
+const sSize = document.getElementById('sSize');
+const sFood = document.getElementById('sFood');
+const sBirth = document.getElementById('sBirth');
+const sDeath = document.getElementById('sDeath');
+const sState = document.getElementById('sState');
+const extinctEl = document.getElementById('extinct');
+
+/* ------------------------------------------------------------------ tuning */
+const CFG = {
+  startPop: 55,
+  maxPop: 260,
+  foodMax: 320,
+  foodRate: 5.0,          // food items per second
+  foodEnergy: 32,
+  energyStart: 42,
+  reproThreshold: 88,
+  reproCost: 44,
+  baseDrain: 2.3,         // energy / second, before size & motion costs
+  motionDrain: 3.4,       // extra energy / second at full speed
+  sizeDrain: 0.55,
+  predationGain: 0.55,
+  minPop: 4
+};
+
+let W = 800, H = 600;
+
+/* ------------------------------------------------------------------ genome */
+function newGenome() {
+  return {
+    maxSpeed: 30 + Math.random() * 70,      // px / s
+    maxForce: 90 + Math.random() * 160,     // px / s^2
+    sense: 55 + Math.random() * 105,        // px
+    size: 3.0 + Math.random() * 5.5,        // px radius
+    agility: 1.4 + Math.random() * 2.6      // wander rate
+  };
+}
+
+function mutate(g) {
+  const jitter = (v, s, lo, hi) => Math.max(lo, Math.min(hi, v + (Math.random() - 0.5) * s));
+  return {
+    maxSpeed: jitter(g.maxSpeed * 1.0, 22, 14, 130),
+    maxForce: jitter(g.maxForce, 60, 50, 300),
+    sense: jitter(g.sense, 26, 30, 190),
+    size: jitter(g.size, 1.1, 2.2, 10.5),
+    agility: jitter(g.agility, 0.6, 0.8, 4.4)
+  };
+}
+
+/* ----------------------------------------------------------------- entities */
+const creatures = [];
+const food = [];      // {x, y, e, r}
+const rings = [];     // transient birth/death visual rings
+
+let generation = 1;
+let births = 0, deaths = 0;
+let paused = false;
+let extinctTimer = 0;
+
+function spawnCreature(x, y, g, gen, energy) {
+  if (creatures.length >= CFG.maxPop) return null;
+  const c = {
+    x: x, y: y,
+    vx: (Math.random() - 0.5) * 40,
+    vy: (Math.random() - 0.5) * 40,
+    energy: energy === undefined ? CFG.energyStart : energy,
+    g: g,
+    gen: gen,
+    wanderAngle: Math.random() * Math.PI * 2,
+    hue: 0,
+    trail: 0
+  };
+  // visual hue is a stable function of the speed gene (fast = hot)
+  c.hue = 168 + (1 - Math.min(1, (c.g.maxSpeed - 14) / 116)) * 96;
+  creatures.push(c);
+  return c;
+}
+
+function spawnFood(x, y) {
+  if (food.length >= CFG.foodMax) food.shift();
+  food.push({
+    x: x === undefined ? 20 + Math.random() * (W - 40) : x,
+    y: y === undefined ? 20 + Math.random() * (H - 40) : y,
+    e: CFG.foodEnergy
+  });
+}
+
+/* ------------------------------------------------------------------ update */
+function update(dt) {
+  /* ---- food spawning --------------------------------------------------- */
+  // Poisson-ish accumulation so the spawn rate does not depend on frame rate.
+  foodAccum += CFG.foodRate * dt;
+  while (foodAccum >= 1) {
+    foodAccum -= 1;
+    spawnFood();
+  }
+
+  /* ---- creature steering ---------------------------------------------- */
+  const n = creatures.length;
+  for (let i = 0; i < n; i++) {
+    const c = creatures[i];
+    const g = c.g;
+
+    // --- accumulate steering force -------------------------------------
+    let fx = 0, fy = 0;
+
+    // 1) SEEK: nearest food within the sense radius
+    let bestD2 = g.sense * g.sense, bestFood = -1;
+    for (let f = 0; f < food.length; f++) {
+      const dx = food[f].x - c.x, dy = food[f].y - c.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) { bestD2 = d2; bestFood = f; }
+    }
+    if (bestFood >= 0) {
+      const dx = food[bestFood].x - c.x, dy = food[bestFood].y - c.y;
+      const inv = 1 / (Math.sqrt(dx * dx + dy * dy) || 1);
+      const dsx = dx * inv * g.maxSpeed, dsy = dy * inv * g.maxSpeed;
+      fx += (dsx - c.vx) * 1.0;
+      fy += (dsy - c.vy) * 1.0;
+      c.trail = 1;                     // visual: is it chasing?
+    } else {
+      // 3) WANDER: a random walk of the *desired heading* — smooth, not jittery
+      c.wanderAngle += (Math.random() - 0.5) * g.agility * dt * 6.0;
+      const dsx = Math.cos(c.wanderAngle) * g.maxSpeed;
+      const dsy = Math.sin(c.wanderAngle) * g.maxSpeed;
+      fx += (dsx - c.vx) * 0.55;
+      fy += (dsy - c.vy) * 0.55;
+      c.trail = 0;
+    }
+
+    // 2) FLEE: bigger creatures within the sense radius
+    let fleeX = 0, fleeY = 0, fleeN = 0;
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      const o = creatures[j];
+      if (o.g.size < g.size * 1.25) continue;
+      const dx = c.x - o.x, dy = c.y - o.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > g.sense * g.sense || d2 < 1e-4) continue;
+      const inv = 1 / Math.sqrt(d2);
+      fleeX += dx * inv; fleeY += dy * inv; fleeN++;
+    }
+    if (fleeN) {
+      const inv = 1 / fleeN;
+      const dsx = fleeX * inv * g.maxSpeed, dsy = fleeY * inv * g.maxSpeed;
+      fx += (dsx - c.vx) * 1.7;
+      fy += (dsy - c.vy) * 1.7;
+    }
+
+    // --- cap the steering force (bounded acceleration) -------------------
+    const fmag = Math.hypot(fx, fy);
+    if (fmag > g.maxForce) {
+      const k = g.maxForce / fmag;
+      fx *= k; fy *= k;
+    }
+
+    // --- integrate ---------------------------------------------------------
+    c.vx += fx * dt;
+    c.vy += fy * dt;
+
+    // clamp speed to the genome's ability
+    const sp = Math.hypot(c.vx, c.vy);
+    if (sp > g.maxSpeed) {
+      const k = g.maxSpeed / sp;
+      c.vx *= k; c.vy *= k;
+    }
+
+    c.x += c.vx * dt;
+    c.y += c.vy * dt;
+
+    // soft walls: creatures turn back at the edges instead of being deleted
+    const m = 12 + g.size;
+    if (c.x < m) { c.x = m; c.vx = Math.abs(c.vx) * 0.8; }
+    else if (c.x > W - m) { c.x = W - m; c.vx = -Math.abs(c.vx) * 0.8; }
+    if (c.y < m) { c.y = m; c.vy = Math.abs(c.vy) * 0.8; }
+    else if (c.y > H - m) { c.y = H - m; c.vy = -Math.abs(c.vy) * 0.8; }
+
+    // --- metabolism -------------------------------------------------------
+    const speedFrac = sp / g.maxSpeed;
+    const drain = CFG.baseDrain + CFG.motionDrain * speedFrac * speedFrac
+                + CFG.sizeDrain * g.size;
+    c.energy -= drain * dt;
+
+    // --- eat food ---------------------------------------------------------
+    for (let f = food.length - 1; f >= 0; f--) {
+      const dx = food[f].x - c.x, dy = food[f].y - c.y;
+      const rr = g.size + 5;
+      if (dx * dx + dy * dy < rr * rr) {
+        c.energy = Math.min(c.energy + food[f].e, 240);
+        food.splice(f, 1);
+      }
+    }
+  }
+
+  /* ---- predation (size based) ----------------------------------------- */
+  for (let i = 0; i < creatures.length; i++) {
+    const a = creatures[i];
+    if (a.energy <= 0) continue;
+    for (let j = 0; j < creatures.length; j++) {
+      if (i === j) continue;
+      const b = creatures[j];
+      if (b.energy <= 0) continue;
+      if (a.g.size < b.g.size * 1.55) continue;   // only clearly bigger hunts
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const rr = a.g.size + b.g.size;
+      if (dx * dx + dy * dy > rr * rr) continue;
+      a.energy = Math.min(a.energy + b.energy * CFG.predationGain, 240);
+      b.energy = 0;                              // prey dies
+      pushRing(b.x, b.y, b.g.size, 232, 82, 64);
+      break;
+    }
+  }
+
+  /* ---- reproduction & death ------------------------------------------- */
+  for (let i = creatures.length - 1; i >= 0; i--) {
+    const c = creatures[i];
+
+    if (c.energy > CFG.reproThreshold && creatures.length < CFG.maxPop) {
+      // split energy with the offspring, mutate the genome
+      c.energy -= CFG.reproCost;
+      const child = spawnCreature(
+        c.x + (Math.random() - 0.5) * 14,
+        c.y + (Math.random() - 0.5) * 14,
+        mutate(c.g),
+        c.gen + 1,
+        CFG.reproCost * 0.8
+      );
+      if (child) {
+        births++;
+        if (child.gen > generation) generation = child.gen;
+        pushRing(c.x, c.y, c.g.size * 2.2, 120, 255, 180);
+      }
+    }
+
+    if (c.energy <= 0) {
+      pushRing(c.x, c.y, c.g.size, 150, 170, 200);
+      creatures.splice(i, 1);
+      deaths++;
+    }
+  }
+
+  /* ---- extinction handling -------------------------------------------- */
+  if (creatures.length === 0) {
+    extinctTimer += dt;
+    extinctEl.style.display = 'grid';
+    if (extinctTimer > 1.4) reseed();
+  } else {
+    extinctTimer = 0;
+    extinctEl.style.display = 'none';
+  }
+
+  /* ---- visual rings fade ---------------------------------------------- */
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.life -= dt;
+    r.r += dt * 42;
+    if (r.life <= 0) rings.splice(i, 1);
+  }
+}
+
+let foodAccum = 0;
+
+function pushRing(x, y, r, cr, cg, cb) {
+  if (rings.length > 160) rings.shift();
+  rings.push({ x: x, y: y, r: r, cr: cr, cg: cg, cb: cb, life: 0.85, max: 0.85 });
+}
+
+/* ------------------------------------------------------------------ render */
+function render() {
+  // motion-blur wash instead of a hard clear -> sense of speed
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(5,8,13,0.30)';
+  ctx.fillRect(0, 0, W, H);
+
+  // faint food patch glow
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < food.length; i++) {
+    const f = food[i];
+    ctx.fillStyle = 'rgba(70,200,220,0.16)';
+    ctx.beginPath(); ctx.arc(f.x, f.y, 8, 0, 6.2831853); ctx.fill();
+    ctx.fillStyle = 'rgba(150,245,255,0.92)';
+    ctx.beginPath(); ctx.arc(f.x, f.y, 2.1, 0, 6.2831853); ctx.fill();
+  }
+
+  // creatures: triangle pointing along velocity, size from genome
+  for (let i = 0; i < creatures.length; i++) {
+    const c = creatures[i];
+    const sp = Math.hypot(c.vx, c.vy);
+    const ang = sp > 1 ? Math.atan2(c.vy, c.vx) : 0;
+    const s = c.g.size;
+    const eFrac = Math.max(0.15, Math.min(1, c.energy / 110));
+
+    // motion trail tint: faster genomes get a longer, hotter smear
+    if (c.trail > 0 && sp > 12) {
+      ctx.strokeStyle = 'hsla(' + c.hue.toFixed(0) + ',85%,68%,0.18)';
+      ctx.lineWidth = Math.max(1, s * 0.4);
+      ctx.beginPath();
+      ctx.moveTo(c.x - c.vx * 0.06, c.y - c.vy * 0.06);
+      ctx.lineTo(c.x, c.y);
+      ctx.stroke();
+    }
+
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.rotate(ang);
+    // body
+    ctx.fillStyle = 'hsla(' + c.hue.toFixed(0) + ',' +
+                    Math.round(45 + 50 * eFrac) + '%,' +
+                    Math.round(32 + 40 * eFrac) + '%,0.94)';
+    ctx.beginPath();
+    ctx.moveTo(s * 1.55, 0);
+    ctx.lineTo(-s * 0.95, s * 0.86);
+    ctx.lineTo(-s * 0.55, 0);
+    ctx.lineTo(-s * 0.95, -s * 0.86);
+    ctx.closePath();
+    ctx.fill();
+
+    // bright core dot
+    ctx.fillStyle = 'hsla(' + c.hue.toFixed(0) + ',100%,' +
+                    Math.round(62 + 30 * eFrac) + '%,' + (0.5 + 0.5 * eFrac) + ')';
+    ctx.beginPath(); ctx.arc(s * 0.15, 0, Math.max(1, s * 0.32), 0, 6.2831853);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // birth / death / predation rings
+  for (let i = 0; i < rings.length; i++) {
+    const r = rings[i];
+    const a = r.life / r.max;
+    ctx.strokeStyle = 'rgba(' + r.cr + ',' + r.cg + ',' + r.cb + ',' + (a * 0.5) + ')';
+    ctx.lineWidth = 1 + a * 2;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.2831853); ctx.stroke();
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+
+  // "population extinct" banner is DOM; nothing else to draw
+}
+
+/* ------------------------------------------------------------------- stats */
+function updateStats() {
+  const n = creatures.length;
+  sPop.textContent = n + ' / ' + CFG.maxPop;
+  sGen.textContent = generation;
+
+  if (n > 0) {
+    let sp = 0, se = 0, si = 0;
+    for (let i = 0; i < n; i++) {
+      sp += creatures[i].g.maxSpeed;
+      se += creatures[i].g.sense;
+      si += creatures[i].g.size;
+    }
+    sSpd.textContent = (sp / n).toFixed(0) + ' px/s';
+    sSense.textContent = (se / n).toFixed(0) + ' px';
+    sSize.textContent = (si / n).toFixed(1) + ' px';
+  } else {
+    sSpd.textContent = '—'; sSense.textContent = '—'; sSize.textContent = '—';
+  }
+
+  sFood.textContent = food.length;
+  sBirth.textContent = births;
+  sDeath.textContent = deaths;
+
+  let state = 'stable';
+  if (n === 0) state = 'extinct';
+  else if (n < 12) state = 'collapsing';
+  else if (n > CFG.maxPop * 0.85) state = 'blooming';
+  else if (food.length < 12 && n > 60) state = 'famine';
+  sState.textContent = state + (paused ? ' · paused' : '');
+}
+
+/* ------------------------------------------------------------------ control */
+function reseed() {
+  extinctTimer = 0;
+  extinctEl.style.display = 'none';
+  creatures.length = 0;
+  for (let i = 0; i < CFG.startPop; i++) {
+    spawnCreature(60 + Math.random() * (W - 120), 60 + Math.random() * (H - 120),
+                  newGenome(), 1);
+  }
+  for (let i = 0; i < 40; i++) spawnFood();
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  const rect = canvas.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width * W;
+  const y = (e.clientY - rect.top) / rect.height * H;
+  // drop a food clot: a cluster of food dots
+  for (let i = 0; i < 16; i++) {
+    spawnFood(x + (Math.random() - 0.5) * 90, y + (Math.random() - 0.5) * 90);
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+  if (e.key === 'r' || e.key === 'R') reseed();
+});
+
+/* -------------------------------------------------------------------- setup */
+let vw = 0, vh = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  vw = window.innerWidth; vh = window.innerHeight;
+  canvas.width = Math.floor(vw * dpr);
+  canvas.height = Math.floor(vh * dpr);
+  canvas.style.width = vw + 'px';
+  canvas.style.height = vh + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (W === 800) { W = vw; H = vh; } else { W = vw; H = vh; }
+  ctx.fillStyle = '#05080d';
+  ctx.fillRect(0, 0, W, H);
+}
+window.addEventListener('resize', resize);
+resize();
+
+reseed();
+for (let i = 0; i < 25; i++) spawnFood();
+
+/* --------------------------------------------------------------------- loop */
+let lastT = 0, statsTimer = 0;
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.05) dt = 0.05;      // cap so a stutter cannot kill the ecosystem
+
+  if (!paused) {
+    // fixed sub-steps keep the steering math stable across frame rates
+    const SUB = 2;
+    for (let i = 0; i < SUB; i++) update(dt / SUB);
+  }
+
+  render();
+
+  statsTimer += dt;
+  if (statsTimer > 0.18) { statsTimer = 0; updateStats(); }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

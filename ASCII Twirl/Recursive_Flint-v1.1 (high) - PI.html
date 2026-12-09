@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ASCII Twirl</title>
+<style>
+  body { margin:0; background:#05060a; display:flex; align-items:center; justify-content:center; height:100vh; }
+  canvas { display:block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  'use strict';
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d');
+  var W = 640, H = 320;
+  canvas.width = W; canvas.height = H;
+
+  // hand-crafted ASCII glyphs for the word "mkahen"
+  var GLYPHS = {
+    m: ["#   #","#   #","# # #","## ##","# # #","#   #","#   #"],
+    k: ["#  #","## #","#   ","# ##","#   ","## #","#  #"],
+    a: [" ## ","#  #","####","#  #","#  #","    "],
+    h: ["#   #","#   #","#####","#    ","#   #","#   #","#   #"],
+    e: ["####","#   ","####","#    ","####","#  #"],
+    n: ["##  ","#  #","#  #","##  ","#  #","#  #"]
+  };
+  var WORD = "mkahen";
+
+  // build the list of ink cells (each is a character in the ASCII word)
+  var segs = [];
+  var colX = 0;
+  for (var li = 0; li < WORD.length; li++) {
+    var glyph = GLYPHS[WORD[li]];
+    var w = 0;
+    for (var r = 0; r < glyph.length; r++) if (glyph[r].length > w) w = glyph[r].length;
+    for (var r = 0; r < glyph.length; r++) {
+      for (var c = 0; c < w; c++) {
+        var ch = glyph[r][c] || ' ';
+        if (ch !== ' ') segs.push({ gx: colX + c, gy: r, ch: ch, depth: li * 40, col: li % 3 === 0 ? '#7df' : (li % 3 === 1 ? '#fdb' : '#9df') });
+      }
+    }
+    colX += w + 6;
+  }
+
+  var cx = W / 2, cy = H / 2;
+  var FOCAL = 300;      // perspective focal length
+  var BASE_SIZE = 16;   // base font size for an "infinite" character
+  var MAX_DEPTH = 6 * 40;
+
+  // previous frame's characters, drawn with low alpha => trailing shadow effect
+  var prev = [];
+
+  function frame(now) {
+    var t = (now || performance.now()) / 1000;
+    var ang = t * 0.0009; // Y-axis spin speed
+    var co = Math.cos(ang), si = Math.sin(ang);
+
+    // ghost pass (previous frame)
+    for (var i = 0; i < prev.length; i++) {
+      ctx.globalAlpha = prev[i].a * 0.2;
+      ctx.font = prev[i].sz + 'px monospace';
+      ctx.fillStyle = prev[i].col;
+      ctx.fillText(prev[i].ch, prev[i].x, prev[i].y);
+    }
+
+    // clear
+    ctx.clearRect(0, 0, W, H);
+
+    var cur = [];
+    for (var s = 0; s < segs.length; s++) {
+      var seg = segs[s];
+      // per-letter bob so the word doesn't look static
+      var gz = seg.gy + Math.sin(t * 2 + s * 0.7) * 2.5;
+      // rotate the letter grid around the Y axis
+      var xp = seg.gx * co + seg.depth * si;
+      var zp = -seg.gx * si + seg.depth * co;
+      if (zp < 1) continue; // behind the camera
+      var x = cx + FOCAL * xp / zp;
+      var y = cy + FOCAL * gz / zp;
+      // depth cue: characters get smaller / more transparent with depth
+      var sc = Math.max(6, BASE_SIZE * (zp / MAX_DEPTH));
+      var a = Math.min(1, 0.35 + 0.65 * (zp / MAX_DEPTH));
+      ctx.font = sc + 'px monospace';
+      ctx.fillStyle = seg.col;
+      ctx.globalAlpha = a;
+      ctx.shadowColor = seg.col;
+      ctx.shadowBlur = 6;
+      ctx.fillText(seg.ch, x, y);
+      cur.push({ x: x, y: y, ch: seg.ch, sz: sc, a: a, col: seg.col });
+    }
+    prev = cur;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

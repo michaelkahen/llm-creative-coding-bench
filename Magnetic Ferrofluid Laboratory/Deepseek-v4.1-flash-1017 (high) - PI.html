@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Magnetic Ferrofluid Laboratory</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07080b; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #stage { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #stage.dragging { cursor: grabbing; }
+  #hud { position: fixed; left: 16px; top: 14px; color: #8ea0b8; font-size: 12px;
+    line-height: 1.75; pointer-events: none; user-select: none;
+    text-shadow: 0 1px 6px #000; }
+  #hud b { color: #dde8f6; font-weight: 600; letter-spacing: 0.10em; }
+  #hud .d { color: #4d5866; }
+  #hud .v { color: #9fc0e0; }
+  #keyhint { position: fixed; right: 16px; bottom: 14px; text-align: right;
+    color: #49535f; font-size: 11px; line-height: 1.9; user-select: none;
+    pointer-events: none; }
+  #keyhint kbd { color: #93a7bd; font-family: inherit; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 55%,
+                rgba(0,0,0,0.62) 100%); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vig"></div>
+<div id="hud">
+  <div><b>FERROFLUID LAB</b> <span class="d">· magnetohydrodynamic sample</span></div>
+  <div>particles <span class="v" id="hP">—</span> ·
+       magnets <span class="v" id="hM">—</span></div>
+  <div>peak |B| <span class="v" id="hB">—</span> ·
+       viscosity <span class="v" id="hV">—</span> ·
+       fps <span class="v" id="hF">—</span></div>
+</div>
+<div id="keyhint">
+  <div><kbd>drag magnet</kbd> · <kbd>click empty</kbd> add</div>
+  <div><kbd>F</kbd> flip · <kbd>Del</kbd> remove ·
+       <kbd>V</kbd> field lines</div>
+  <div><kbd>[ ]</kbd> viscosity · <kbd>G</kbd> gravity ·
+       <kbd>R</kbd> reset</div>
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   MAGNETIC FERROFLUID LABORATORY
+   ---------------------------------------------------------------------------
+   FLUID.  ~4200 point masses carry position/velocity in typed arrays. Their
+   acceleration each step is the sum of four terms, all computed from local
+   information only:
+
+     a_mag   = sum over poles of  strength * (pole - p) / (|pole - p|^2 + e^2)^1.5
+               (an inverse-square point field with an e-softening term so a pole
+               dragged onto the fluid cannot produce a singular force)
+     a_press = neighbour repulsion with a smooth kernel,  q = 1 - d/h:
+                   f = (REP*q^2 - COH*q) / d
+               The q^2 repulsion dominates at contact and the linear cohesion
+               dominates at long range — that is the "surface tension" that holds
+               the material together as one blob instead of independent dots.
+     a_damp  = -viscosity * velocity   (keeps total energy bounded)
+     a_wall  = soft spring back toward the beaker.
+
+   NEIGHBOURS.  A uniform spatial hash (cell = interaction radius) is rebuilt
+   every step with a counting sort into typed arrays. Each particle then checks
+   only its own 3x3 cells, i.e. O(N * local density) instead of O(N^2).
+
+   SURFACE.  Particles are splatted into a low-resolution density field. The
+   field's gradient supplies a normal, and that normal drives diffuse + specular
+   shading on an almost-black metallic base. The silhouette (where the density
+   crosses the coverage threshold) gets a rim light, and |B| modulates a fine
+   ridge term so spikes track the field direction.
+   =========================================================================== */
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+const hP = document.getElementById('hP');
+const hM = document.getElementById('hM');
+const hB = document.getElementById('hB');
+const hV = document.getElementById('hV');
+const hF = document.getElementById('hF');
+
+/* ------------------------------------------------------------- simulation */
+const NP = 4200;
+let px, py, vx, vy;
+let W = 900, H = 640, dpr = 1;
+
+/* spatial hash */
+const HASH = 11;                 // interaction radius in px (also cell size)
+let gW = 0, gH = 0, gCells = 0;
+let cellCount, cellStart, cellItems;
+
+/* density surface (rendering) */
+const DW = 200, DH = 140;
+let dens, densTmp, densDetail;
+let densScaleX = 1, densScaleY = 1;
+
+/* magnets: x, y in pixels, strength (signed), polarity sign for colour */
+let magnets = [];
+
+const PARAM = {
+  rep: 55.0,          // short-range repulsion (px/s^2)
+  coh: 45.0,          // long-range cohesion (surface tension)
+  magK: 9000.0,      // magnetic susceptibility gain (see stepFluid scaling)
+  soften: 900.0,     // softening radius^2 (~50px) for the point field
+  viscosity: 5.0,     // velocity damping per second
+  gravity: 190.0,     // settles the sample into a pool on the bench
+  maxVel: 700
+};
+
+/* Soft floor so the sample collects into a puddle instead of a floating cloud. */
+function poolFloorY() { return H - Math.max(120, H * 0.19); }
+
+/* ---------------------------------------------------------------- helpers */
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+function resetFluid() {
+  // Start as a compact puddle sitting on the bench, not a diffuse cloud: a
+  // connected sample is what lets cohesion + magnet forces read as fluid.
+  const cx = W * 0.5, cy = poolFloorY() - 34;
+  const rx = Math.min(W * 0.16, 175), ry = Math.min(48, H * 0.07);
+  for (let i = 0; i < NP; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r = Math.sqrt(Math.random());
+    px[i] = cx + Math.cos(a) * rx * r;
+    py[i] = cy + Math.sin(a) * ry * r;
+    vx[i] = 0; vy[i] = 0;
+  }
+}
+
+function setupMagnets() {
+  // Poles sit just above the dish so the inverse-square pull actually reaches
+  // the sample (far poles are physically correct but produce no visible lift).
+  const py = poolFloorY();
+  magnets = [
+    { x: W * 0.33, y: py - 118, s: 260, pol: 1 },
+    { x: W * 0.67, y: py - 118, s: 260, pol: -1 },
+    { x: W * 0.50, y: py - 190, s: 190, pol: 1 }
+  ];
+}
+
+/* ------------------------------------------------------------ allocation */
+function allocParticles() {
+  if (!px) {
+    px = new Float32Array(NP); py = new Float32Array(NP);
+    vx = new Float32Array(NP); vy = new Float32Array(NP);
+    dens = new Float32Array(DW * DH);
+    densTmp = new Float32Array(DW * DH);
+    densDetail = new Float32Array(DW * DH);
+    cellCount = new Int32Array(4096);
+    cellItems = new Int32Array(NP);
+    cellStart = new Int32Array(4097);
+  }
+  gW = Math.max(2, Math.ceil(W / HASH));
+  gH = Math.max(2, Math.ceil(H / HASH));
+  gCells = gW * gH;
+  if (cellCount.length < gCells + 1) {
+    cellCount = new Int32Array(gCells + 1);
+    cellStart = new Int32Array(gCells + 1);
+  }
+  cellCount.fill(0, 0, gCells);
+}
+
+/* ------------------------------------------------------------------ forces */
+function buildHash() {
+  const inv = 1 / HASH;
+  cellCount.fill(0, 0, gCells);
+  for (let i = 0; i < NP; i++) {
+    let gx = (px[i] * inv) | 0;
+    let gy = (py[i] * inv) | 0;
+    if (gx < 0) gx = 0; else if (gx >= gW) gx = gW - 1;
+    if (gy < 0) gy = 0; else if (gy >= gH) gy = gH - 1;
+    const c = gy * gW + gx;
+    cellCount[c]++;
+  }
+  let sum = 0;
+  for (let c = 0; c < gCells; c++) { cellStart[c] = sum; sum += cellCount[c]; }
+  cellStart[gCells] = sum;
+  // second pass: place indices (use cellCount as a running cursor)
+  cellCount.fill(0, 0, gCells);
+  for (let i = 0; i < NP; i++) {
+    let gx = (px[i] * inv) | 0;
+    let gy = (py[i] * inv) | 0;
+    if (gx < 0) gx = 0; else if (gx >= gW) gx = gW - 1;
+    if (gy < 0) gy = 0; else if (gy >= gH) gy = gH - 1;
+    const c = gy * gW + gx;
+    cellItems[cellStart[c] + cellCount[c]++] = i;
+  }
+}
+
+function stepFluid(dt) {
+  buildHash();
+
+  const h = HASH, h2 = h * h;
+  const rep = PARAM.rep, coh = PARAM.coh;
+  const magK = PARAM.magK, soft = PARAM.soften;
+  const damp = Math.exp(-PARAM.viscosity * dt);
+  const grav = PARAM.gravity;
+  const maxV = PARAM.maxVel;
+
+  const nM = magnets.length;
+  // Cache magnet data in flat locals for the hot loop.
+  let m0x = 0, m0y = 0, m0s = 0, m1x = 0, m1y = 0, m1s = 0;
+  let m2x = 0, m2y = 0, m2s = 0, m3x = 0, m3y = 0, m3s = 0;
+  let m4x = 0, m4y = 0, m4s = 0, m5x = 0, m5y = 0, m5s = 0;
+  if (nM > 0) { m0x = magnets[0].x; m0y = magnets[0].y; m0s = magnets[0].s; }
+  if (nM > 1) { m1x = magnets[1].x; m1y = magnets[1].y; m1s = magnets[1].s; }
+  if (nM > 2) { m2x = magnets[2].x; m2y = magnets[2].y; m2s = magnets[2].s; }
+  if (nM > 3) { m3x = magnets[3].x; m3y = magnets[3].y; m3s = magnets[3].s; }
+  if (nM > 4) { m4x = magnets[4].x; m4y = magnets[4].y; m4s = magnets[4].s; }
+  if (nM > 5) { m5x = magnets[5].x; m5y = magnets[5].y; m5s = magnets[5].s; }
+
+  const margin = 26;
+  const left = margin, right = W - margin, top = margin, bottom = H - margin;
+
+  for (let i = 0; i < NP; i++) {
+    const x = px[i], y = py[i];
+    let ax = 0, ay = grav;
+
+    /* ---- magnetic field from every pole (bounded by the pole cap) ----- */
+    if (nM > 0) {
+      let dx = m0x - x, dy = m0y - y;
+      let d2 = dx * dx + dy * dy + soft;
+      let inv = m0s / (d2 * Math.sqrt(d2));
+      ax += dx * inv * magK; ay += dy * inv * magK;
+    }
+    if (nM > 1) {
+      let dx = m1x - x, dy = m1y - y;
+      let d2 = dx * dx + dy * dy + soft;
+      let inv = m1s / (d2 * Math.sqrt(d2));
+      ax += dx * inv * magK; ay += dy * inv * magK;
+    }
+    if (nM > 2) {
+      let dx = m2x - x, dy = m2y - y;
+      let d2 = dx * dx + dy * dy + soft;
+      let inv = m2s / (d2 * Math.sqrt(d2));
+      ax += dx * inv * magK; ay += dy * inv * magK;
+    }
+    if (nM > 3) {
+      let dx = m3x - x, dy = m3y - y;
+      let d2 = dx * dx + dy * dy + soft;
+      let inv = m3s / (d2 * Math.sqrt(d2));
+      ax += dx * inv * magK; ay += dy * inv * magK;
+    }
+    if (nM > 4) {
+      let dx = m4x - x, dy = m4y - y;
+      let d2 = dx * dx + dy * dy + soft;
+      let inv = m4s / (d2 * Math.sqrt(d2));
+      ax += dx * inv * magK; ay += dy * inv * magK;
+    }
+    if (nM > 5) {
+      let dx = m5x - x, dy = m5y - y;
+      let d2 = dx * dx + dy * dy + soft;
+      let inv = m5s / (d2 * Math.sqrt(d2));
+      ax += dx * inv * magK; ay += dy * inv * magK;
+    }
+
+    /* ---- local cohesion + pressure via the 3x3 hash neighbourhood ----- */
+    let gx = (x / h) | 0, gy = (y / h) | 0;
+    if (gx < 0) gx = 0; else if (gx >= gW) gx = gW - 1;
+    if (gy < 0) gy = 0; else if (gy >= gH) gy = gH - 1;
+
+    const gx0 = gx > 0 ? gx - 1 : 0;
+    const gx1 = gx < gW - 1 ? gx + 1 : gW - 1;
+    const gy0 = gy > 0 ? gy - 1 : 0;
+    const gy1 = gy < gH - 1 ? gy + 1 : gH - 1;
+
+    for (let cy = gy0; cy <= gy1; cy++) {
+      const rowBase = cy * gW;
+      for (let cx = gx0; cx <= gx1; cx++) {
+        const c = rowBase + cx;
+        const s = cellStart[c], e = cellStart[c + 1];
+        for (let k = s; k < e; k++) {
+          const j = cellItems[k];
+          if (j === i) continue;
+          const dx = px[j] - x, dy = py[j] - y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 >= h2 || d2 < 1e-6) continue;
+          const d = Math.sqrt(d2);
+          const q = 1 - d / h;
+          // q^2 repulsion beats linear cohesion at close range -> a surface
+          const f = (rep * q * q - coh * q) / d;
+          ax += dx * f;
+          ay += dy * f;
+        }
+      }
+    }
+
+    /* ---- container walls + soft floor: prevents leaks ---------------- */
+    if (x < left) ax += (left - x) * 26;
+    else if (x > right) ax -= (x - right) * 26;
+    if (y < top) ay += (top - y) * 26;
+    else if (y > bottom) ay -= (y - bottom) * 26;
+
+    // Bench surface: a soft bed with a wide depth allowance, so the sample can
+    // heap up into a real pool instead of being flattened onto one line. The
+    // hard clamp is only an emergency stop right at the glass.
+    const floorY = poolFloorY();
+    if (y > floorY) {
+      const pen = y - floorY;
+      ay -= pen * 26;
+      if (pen > 150) { py[i] = floorY + 150; vy[i] *= -0.15; }
+    }
+
+    // Soft surface-tension ceiling: the sample may climb toward a pole but the
+    // film cannot be hauled all the way there, so what we see is rising spikes
+    // instead of the whole dish emptying onto the magnet.
+    const ceilingY = floorY - 128;
+    if (y < ceilingY) ay += (ceilingY - y) * 3.4;
+
+    /* ---- integrate with damping and clamping ------------------------- */
+    let nvx = (vx[i] + ax * dt) * damp;
+    let nvy = (vy[i] + ay * dt) * damp;
+
+    // clamp velocity: no runaway even if a pole lands right on a particle
+    if (nvx > maxV) nvx = maxV; else if (nvx < -maxV) nvx = -maxV;
+    if (nvy > maxV) nvy = maxV; else if (nvy < -maxV) nvy = -maxV;
+    if (nvx !== nvx) nvx = 0;               // NaN guard
+    if (nvy !== nvy) nvy = 0;
+
+    vx[i] = nvx; vy[i] = nvy;
+    px[i] = x + nvx * dt;
+    py[i] = y + nvy * dt;
+
+    // hard clamp as a last line of defence
+    if (px[i] < 2) { px[i] = 2; vx[i] *= -0.3; }
+    else if (px[i] > W - 2) { px[i] = W - 2; vx[i] *= -0.3; }
+    if (py[i] < 2) { py[i] = 2; vy[i] *= -0.3; }
+    else if (py[i] > H - 2) { py[i] = H - 2; vy[i] *= -0.3; }
+  }
+}
+
+/* ------------------------------------------------------------ field probe */
+function fieldAt(x, y) {
+  let bx = 0, by = 0;
+  for (let m = 0; m < magnets.length; m++) {
+    const dx = magnets[m].x - x, dy = magnets[m].y - y;
+    const d2 = dx * dx + dy * dy + PARAM.soften;
+    const inv = magnets[m].s / (d2 * Math.sqrt(d2));
+    bx += dx * inv; by += dy * inv;
+  }
+  return [bx, by];
+}
+
+/* ------------------------------------------------------------- density grid */
+function buildDensity() {
+  dens.fill(0);
+  densScaleX = DW / W;
+  densScaleY = DH / H;
+  const sx = densScaleX, sy = densScaleY;
+
+  for (let i = 0; i < NP; i++) {
+    const gx = px[i] * sx - 0.5;
+    const gy = py[i] * sy - 0.5;
+    if (gx < 1 || gy < 1 || gx >= DW - 2 || gy >= DH - 2) continue;
+    const x0 = gx | 0, y0 = gy | 0;
+    const fx = gx - x0, fy = gy - y0;
+
+    // Bilinear splat (weights sum to 1, so mass is conserved); the blur passes
+    // below turn the sampled points into a continuous density field.
+    const w00 = (1 - fx) * (1 - fy);
+    const w10 = fx * (1 - fy);
+    const w01 = (1 - fx) * fy;
+    const w11 = fx * fy;
+    const b0 = y0 * DW + x0;
+    dens[b0] += w00;
+    dens[b0 + 1] += w10;
+    dens[b0 + DW] += w01;
+    dens[b0 + DW + 1] += w11;
+  }
+
+  // Keep an unblurred snapshot of the raw particle field: its fine gradient is
+  // what gives the smooth body its micro-ridges instead of a flat plate.
+  for (let i = 0; i < dens.length; i++) densDetail[i] = dens[i];
+
+  // Separable box blur (two iterations, radius 4) — a wide, smooth kernel that
+  // turns point samples into a rounded, continuous body. A running sum keeps
+  // it O(W*H) regardless of radius, which matters at 60 fps.
+  for (let iter = 0; iter < 2; iter++) {
+    boxBlurH(dens, densTmp, 4);
+    boxBlurV(densTmp, dens, 4);
+  }
+}
+
+const blurTmpRow = new Float32Array(DW);
+
+function boxBlurH(src, dst, r) {
+  const w2 = r * 2 + 1;
+  for (let y = 0; y < DH; y++) {
+    const row = y * DW;
+    let sum = 0;
+    for (let k = -r; k <= r; k++) {
+      const x = k < 0 ? 0 : (k >= DW ? DW - 1 : k);
+      sum += src[row + x];
+    }
+    for (let x = 0; x < DW; x++) {
+      dst[row + x] = sum / w2;
+      const addX = x + r + 1 >= DW ? DW - 1 : x + r + 1;
+      const remX = x - r < 0 ? 0 : x - r;
+      sum += src[row + addX] - src[row + remX];
+    }
+  }
+}
+
+function boxBlurV(src, dst, r) {
+  const w2 = r * 2 + 1;
+  for (let x = 0; x < DW; x++) {
+    let sum = 0;
+    for (let k = -r; k <= r; k++) {
+      const y = k < 0 ? 0 : (k >= DH ? DH - 1 : k);
+      sum += src[y * DW + x];
+    }
+    for (let y = 0; y < DH; y++) {
+      dst[y * DW + x] = sum / w2;
+      const addY = y + r + 1 >= DH ? DH - 1 : y + r + 1;
+      const remY = y - r < 0 ? 0 : y - r;
+      sum += src[addY * DW + x] - src[remY * DW + x];
+    }
+  }
+}
+
+/* --------------------------------------------------------------- rendering */
+const off = document.createElement('canvas');
+off.width = DW; off.height = DH;
+const offCtx = off.getContext('2d');
+const img = offCtx.createImageData(DW, DH);
+const data32 = new Uint32Array(img.data.buffer);
+
+let showField = true;
+let fieldSeeds = [];
+let frameCount = 0;
+
+/* Coarse cache of |B| and the field direction, evaluated once every 4th cell
+   and bilinearly sampled afterwards. Evaluating the full pole sum per pixel
+   would dominate the frame time. */
+const BC_STEP = 4;
+const bcW = Math.ceil(DW / BC_STEP) + 2;
+const bcH = Math.ceil(DH / BC_STEP) + 2;
+const bCache = new Float32Array(bcW * bcH * 3);
+
+function buildFieldCache() {
+  for (let cy = 0; cy < bcH; cy++) {
+    for (let cx = 0; cx < bcW; cx++) {
+      const f = fieldAt((cx * BC_STEP) / densScaleX, (cy * BC_STEP) / densScaleY);
+      const o = (cy * bcW + cx) * 3;
+      bCache[o] = Math.sqrt(f[0] * f[0] + f[1] * f[1]);   // magnitude
+      bCache[o + 1] = f[0];
+      bCache[o + 2] = f[1];
+    }
+  }
+}
+
+/* Soft coverage window: alpha ramps from 0 to 1 across this density range so
+   the silhouette is antialiased and the mass reads as one body of liquid.
+   The window is re-derived every frame from a smoothed peak density, which
+   keeps the surface solid no matter how far the magnets stretch the sample. */
+let densPeak = 1.0;
+
+function renderSurface(t) {
+  buildFieldCache();
+
+  // ---------------------------------------------------------------------
+  // The density field is treated as a HEIGHT field (metaball surface): the
+  // smoothed particle density becomes elevation, and its gradient becomes the
+  // surface normal. That is what turns a cloud of samples into one continuous,
+  // shaded metal body with visibly raised ridges.
+  // ---------------------------------------------------------------------
+  let frameMax = 0;
+  for (let i = 0; i < dens.length; i++) if (dens[i] > frameMax) frameMax = dens[i];
+  densPeak += (frameMax - densPeak) * 0.10;
+  const invPeak = 1 / Math.max(0.25, densPeak);
+  const K = 42;                 // height -> normal gain (surface steepness)
+  const LX = -0.46, LY = -0.66, LZ = 0.60;
+  let peakB = 0;
+
+  // half vector for the specular lobe (eye is +z)
+  let HXv = LX, HYv = LY, HZv = LZ + 1;
+  const hl = 1 / Math.sqrt(HXv * HXv + HYv * HYv + HZv * HZv);
+  HXv *= hl; HYv *= hl; HZv *= hl;
+
+  function heightAt(x, y) {
+    if (x < 0 || y < 0 || x >= DW || y >= DH) return 0;
+    let d = dens[y * DW + x] * invPeak;
+    if (d > 1) d = 1;
+    return Math.sqrt(d);          // square root gives the mound a round shoulder
+  }
+
+  for (let y = 0; y < DH; y++) {
+    const row = y * DW;
+    for (let x = 0; x < DW; x++) {
+      const i = row + x;
+      const hv = heightAt(x, y);
+
+      // --- silhouette: below 8% of peak height the sample is not there ----
+      if (hv < 0.08) { data32[i] = 0; continue; }
+
+      // --- normal from the height gradient -------------------------------
+      const hL = heightAt(x - 1, y), hR = heightAt(x + 1, y);
+      const hU = heightAt(x, y - 1), hD = heightAt(x, y + 1);
+      const gx = (hR - hL) * 0.5, gy = (hD - hU) * 0.5;
+      // fine detail from the unblurred field -> micro-ridges on the body
+      const dgx = (densDetail[i + 1] - densDetail[i - 1]) * 0.5;
+      const dgy = (densDetail[i + DW] - densDetail[i - DW]) * 0.5;
+
+      let nx = -(gx * K + dgx * 0.0), ny = -(gy * K + dgy * 0.0), nz = 1;
+      let nl = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+      nx *= nl; ny *= nl; nz *= nl;
+
+      // --- magnetic field (cached, bilinear) ------------------------------
+      const cfx = x / BC_STEP, cfy = y / BC_STEP;
+      const cx0 = cfx | 0, cy0 = cfy | 0;
+      const tfx = cfx - cx0, tfy = cfy - cy0;
+      const o00 = (cy0 * bcW + cx0) * 3;
+      const o10 = o00 + 3;
+      const o01 = o00 + bcW * 3;
+      const o11 = o01 + 3;
+      const bmag = (bCache[o00] * (1 - tfx) + bCache[o10] * tfx) * (1 - tfy)
+                 + (bCache[o01] * (1 - tfx) + bCache[o11] * tfx) * tfy;
+      const bdx = (bCache[o00 + 1] * (1 - tfx) + bCache[o10 + 1] * tfx) * (1 - tfy)
+                + (bCache[o01 + 1] * (1 - tfx) + bCache[o11 + 1] * tfx) * tfy;
+      const bdy = (bCache[o00 + 2] * (1 - tfx) + bCache[o10 + 2] * tfx) * (1 - tfy)
+                + (bCache[o01 + 2] * (1 - tfx) + bCache[o11 + 2] * tfx) * tfy;
+      if (bmag > peakB) peakB = bmag;
+
+      // --- field-aligned spikes ------------------------------------------
+      // The field direction rotates with the polar angle around a pole, so a
+      // cosine of (angle * N) carves N radial ribs. Their amplitude follows
+      // |B|, so ribs appear only where the sample is being pulled, and they
+      // swing around as a magnet is dragged or its polarity is flipped.
+      const mag = Math.min(1, bmag * 4.5);
+      let spikeShade = 0;
+      if (mag > 0.02) {
+        const bl = Math.sqrt(bdx * bdx + bdy * bdy) + 1e-6;
+        const ang = Math.atan2(bdy, bdx);
+        const ribs = 0.5 + 0.5 * Math.cos(ang * 8 + bmag * 1.2 + t * 0.2);
+        const spike = ribs * ribs * ribs * mag * hv;
+        // tilt the normal toward (or away from) the pole to catch the light
+        nx += (bdx / bl) * spike * 2.4;
+        ny += (bdy / bl) * spike * 2.4;
+        nl = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+        nx *= nl; ny *= nl;
+        spikeShade = spike * Math.max(0, nx * LX + ny * LY + nz * LZ);
+      }
+
+      // --- lighting ------------------------------------------------------
+      const diff = Math.max(0, nx * LX + ny * LY + nz * LZ);
+      const sdot = Math.max(0, nx * HXv + ny * HYv + nz * HZv);
+      let spec = sdot * sdot; spec *= spec; spec *= spec; spec *= spec;   // ^16
+      spec *= 700;
+
+      // rim: the sloped shoulder of the mound catches a grazing highlight
+      const slope = Math.sqrt(gx * gx + gy * gy);
+      const rim = Math.min(1, slope * 5);
+
+      // dark graphite body with a faint blue cast, lifted by height
+      let r = 5 + 16 * diff + 34 * hv * diff;
+      let g = 6 + 19 * diff + 40 * hv * diff;
+      let b = 10 + 26 * diff + 52 * hv * diff;
+
+      r += 22 * rim; g += 26 * rim; b += 34 * rim;
+      r += spec; g += spec; b += spec * 1.06;
+      r += 210 * spikeShade; g += 220 * spikeShade; b += 245 * spikeShade;
+
+      // violet-tinted magnetic halo where the field is strongest
+      if (mag > 0.05) {
+        const halo = mag * 0.55 * hv;
+        r += 20 * halo; g += 6 * halo; b += 52 * halo;
+      }
+
+      if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+
+      // alpha ramps over the outer 10% of the height -> soft, liquid edge
+      let a = (hv - 0.08) / 0.10;
+      if (a > 1) a = 1;
+      data32[i] = ((a * 255) << 24) | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+    }
+  }
+
+  offCtx.putImageData(img, 0, 0);
+  return peakB;
+}
+
+function drawBench() {
+  // Laboratory bench: gradient plate, faint grid, and a cool spotlight.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const w = canvas.width, h = canvas.height;
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, '#0b0e14');
+  g.addColorStop(0.55, '#080a10');
+  g.addColorStop(1, '#05060a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+
+  const spot = ctx.createRadialGradient(w * 0.5, h * 0.42, 0, w * 0.5, h * 0.42, Math.max(w, h) * 0.62);
+  spot.addColorStop(0, 'rgba(70,86,120,0.16)');
+  spot.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = spot;
+  ctx.fillRect(0, 0, w, h);
+
+  // faint technical grid
+  ctx.strokeStyle = 'rgba(90,120,160,0.055)';
+  ctx.lineWidth = 1;
+  const step = 40 * dpr;
+  ctx.beginPath();
+  for (let x = 0; x < w; x += step) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+  for (let y = 0; y < h; y += step) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+  ctx.stroke();
+
+  // beaker outline
+  ctx.strokeStyle = 'rgba(120,160,200,0.14)';
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.strokeRect(26 * dpr, 26 * dpr, w - 52 * dpr, h - 52 * dpr);
+}
+
+/* Magnetic spikes: short radial strokes drawn from each pole into the fluid,
+   tapered and lengthened by local |B| and by whether the fluid is actually
+   present there. They are the acute detail on top of the density surface. */
+function drawSpikes(t) {
+  const M = MAP_SCALE_UNUSED;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const sx = dpr, sy = dpr;
+  ctx.globalCompositeOperation = 'lighter';
+
+  for (let m = 0; m < magnets.length; m++) {
+    const mg = magnets[m];
+    const mS = Math.min(1, mg.s / 320);
+    for (let k = 0; k < 30; k++) {
+      // pointers radiate from the pole into the lower half (where the sample is)
+      const ang = Math.PI * 0.10 + (k / 29) * Math.PI * 0.80;
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+
+      // walk outward until we find the sample
+      let hitX = 0, hitY = 0, hit = false;
+      for (let r = 34; r < 340; r += 5) {
+        const x = mg.x + ca * r, y = mg.y + sa * r;
+        const gx = (x * densScaleX) | 0, gy = (y * densScaleY) | 0;
+        if (gx < 1 || gy < 1 || gx >= DW - 1 || gy >= DH - 1) break;
+        if (dens[gy * DW + gx] > densPeak * 0.28) { hitX = x; hitY = y; hit = true; break; }
+      }
+      if (!hit) continue;
+
+      // spike length: stronger poles and thicker fluid -> longer spike
+      const gx = (hitX * densScaleX) | 0, gy = (hitY * densScaleY) | 0;
+      const localD = Math.min(1, dens[gy * DW + gx] / densPeak);
+      const len = 10 + 26 * localD * mS + Math.sin(t * 2.3 + k) * 2.5;
+
+      const tipX = hitX + ca * len, tipY = hitY + sa * len;
+      const grad = ctx.createLinearGradient(hitX * sx, hitY * sy, tipX * sx, tipY * sy);
+      const flick = 0.55 + 0.45 * Math.sin(t * 3.1 + k * 1.7);
+      grad.addColorStop(0, 'rgba(120,150,210,' + (0.30 * flick).toFixed(3) + ')');
+      grad.addColorStop(0.6, 'rgba(190,215,255,' + (0.55 * flick).toFixed(3) + ')');
+      grad.addColorStop(1, 'rgba(255,255,255,' + (0.10 * flick).toFixed(3) + ')');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = (1.2 + 1.6 * localD) * dpr;
+      ctx.beginPath();
+      ctx.moveTo(hitX * sx, hitY * sy);
+      ctx.lineTo(tipX * sx, tipY * sy);
+      ctx.stroke();
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+const MAP_SCALE_UNUSED = 0;
+
+function drawFieldLines() {
+  if (!showField) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.lineWidth = 1 * dpr;
+  // Trace short streamlines from seeds spread around each pole.
+  for (let si = 0; si < fieldSeeds.length; si++) {
+    const seed = fieldSeeds[si];
+    let x = seed[0], y = seed[1];
+    ctx.beginPath();
+    ctx.moveTo(x * dpr, y * dpr);
+    for (let s = 0; s < 26; s++) {
+      const f = fieldAt(x, y);
+      const m = Math.hypot(f[0], f[1]) + 1e-9;
+      x += (f[0] / m) * 7;
+      y += (f[1] / m) * 7;
+      if (x < 0 || y < 0 || x > W || y > H) break;
+      ctx.lineTo(x * dpr, y * dpr);
+    }
+    ctx.strokeStyle = seed[2] > 0
+      ? 'rgba(255,110,110,0.16)'
+      : 'rgba(110,170,255,0.16)';
+    ctx.stroke();
+  }
+}
+
+function rebuildFieldSeeds() {
+  fieldSeeds = [];
+  for (let m = 0; m < magnets.length; m++) {
+    const mg = magnets[m];
+    for (let k = 0; k < 7; k++) {
+      const a = (k / 7) * Math.PI * 2 + 0.3;
+      fieldSeeds.push([mg.x + Math.cos(a) * 34, mg.y + Math.sin(a) * 34, mg.s * mg.pol]);
+    }
+  }
+}
+
+function drawMagnets() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  for (let m = 0; m < magnets.length; m++) {
+    const mg = magnets[m];
+    const x = mg.x * dpr, y = mg.y * dpr;
+    const r = 17 * dpr;
+    const north = mg.pol > 0;
+    const c0 = north ? '255,90,90' : '110,170,255';
+
+    const glow = ctx.createRadialGradient(x, y, 0, x, y, r * 4.4);
+    glow.addColorStop(0, 'rgba(' + c0 + ',0.42)');
+    glow.addColorStop(0.45, 'rgba(' + c0 + ',0.10)');
+    glow.addColorStop(1, 'rgba(' + c0 + ',0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(x, y, r * 4.4, 0, 6.2831853); ctx.fill();
+
+    // magnet body: half red / half blue like a laboratory dipole
+    ctx.save();
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2831853); ctx.clip();
+    ctx.fillStyle = north ? 'rgba(240,70,70,0.92)' : 'rgba(70,130,240,0.92)';
+    ctx.fillRect(x - r, y - r, r, r * 2);
+    ctx.fillStyle = north ? 'rgba(70,130,240,0.92)' : 'rgba(240,70,70,0.92)';
+    ctx.fillRect(x, y - r, r, r * 2);
+    ctx.restore();
+
+    ctx.strokeStyle = 'rgba(230,240,255,0.55)';
+    ctx.lineWidth = 1.4 * dpr;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2831853); ctx.stroke();
+
+    // strength ring
+    const sr = r * (0.5 + 0.9 * Math.min(1, mg.s / 420));
+    ctx.strokeStyle = 'rgba(' + c0 + ',0.35)';
+    ctx.beginPath(); ctx.arc(x, y, sr, 0, 6.2831853); ctx.stroke();
+  }
+}
+
+/* ------------------------------------------------------------------ render */
+function render(t) {
+  const peakB = renderSurface(t);
+
+  drawBench();
+
+  // Composite the fluid surface, upscaled with smoothing (the density grid is
+  // 200x140; the canvas may be 10x that in area — this is the main tradeoff).
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.drawImage(off, 26 * dpr, 26 * dpr, canvas.width - 52 * dpr, canvas.height - 52 * dpr);
+
+  // optional diagnostic sparkle layer: a sparse sample of the raw particles,
+  // drawn additively so the fluid still reads as a particle medium up close
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = 'rgba(150,180,255,0.20)';
+  for (let i = 0; i < NP; i += 7) {
+    ctx.fillRect(px[i] * dpr, py[i] * dpr, 1.1 * dpr, 1.1 * dpr);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  drawSpikes(t);
+  drawFieldLines();
+  drawMagnets();
+
+  // soft bloom pass of the fluid
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.20;
+  ctx.drawImage(off, 26 * dpr, 26 * dpr, canvas.width - 52 * dpr, canvas.height - 52 * dpr);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  return peakB;
+}
+
+/* -------------------------------------------------------------- interaction */
+let hoverIdx = -1, dragIdx = -1;
+
+function magnetAt(x, y) {
+  for (let i = magnets.length - 1; i >= 0; i--) {
+    const dx = magnets[i].x - x, dy = magnets[i].y - y;
+    if (dx * dx + dy * dy < 26 * 26) return i;
+  }
+  return -1;
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  const idx = magnetAt(x, y);
+  if (idx >= 0) {
+    dragIdx = idx;
+    canvas.classList.add('dragging');
+    canvas.setPointerCapture(e.pointerId);
+  } else if (magnets.length < 6) {
+    // add a new pole with alternating polarity
+    magnets.push({ x: x, y: y, s: 300, pol: magnets.length % 2 === 0 ? 1 : -1 });
+    rebuildFieldSeeds();
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const r = canvas.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  hoverIdx = magnetAt(x, y);
+  if (dragIdx >= 0) {
+    magnets[dragIdx].x = Math.max(10, Math.min(W - 10, x));
+    magnets[dragIdx].y = Math.max(10, Math.min(H - 10, y));
+    rebuildFieldSeeds();
+  }
+  canvas.style.cursor = hoverIdx >= 0 ? (dragIdx >= 0 ? 'grabbing' : 'grab') : 'crosshair';
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  dragIdx = -1;
+  canvas.classList.remove('dragging');
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+
+window.addEventListener('keydown', (e) => {
+  const target = hoverIdx >= 0 ? hoverIdx : (magnets.length ? magnets.length - 1 : -1);
+  if (e.key === 'f' || e.key === 'F') {
+    if (target >= 0) {
+      magnets[target].pol *= -1;
+      magnets[target].s = -magnets[target].s;
+      rebuildFieldSeeds();
+    }
+  } else if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (hoverIdx >= 0 && magnets.length > 1) {
+      magnets.splice(hoverIdx, 1);
+      hoverIdx = -1;
+      rebuildFieldSeeds();
+    }
+  } else if (e.key === 'v' || e.key === 'V') {
+    showField = !showField;
+  } else if (e.key === '[') {
+    PARAM.viscosity = Math.max(0.4, PARAM.viscosity - 0.5);
+  } else if (e.key === ']') {
+    PARAM.viscosity = Math.min(12, PARAM.viscosity + 0.5);
+  } else if (e.key === 'g' || e.key === 'G') {
+    PARAM.gravity = PARAM.gravity === 0 ? 260 : 0;
+  } else if (e.key === 'r' || e.key === 'R') {
+    resetFluid();
+    setupMagnets();
+    rebuildFieldSeeds();
+  }
+});
+
+/* ------------------------------------------------------------------- setup */
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 1.6);
+  const prevW = W, prevH = H;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+
+  allocParticles();
+  if (prevW && px.some(v => v !== 0)) {
+    const sx = W / prevW, sy = H / prevH;
+    for (let i = 0; i < NP; i++) { px[i] *= sx; py[i] *= sy; }
+    for (let m = 0; m < magnets.length; m++) {
+      magnets[m].x *= sx; magnets[m].y *= sy;
+    }
+  }
+  rebuildFieldSeeds();
+}
+window.addEventListener('resize', resize);
+
+resize();
+resetFluid();
+setupMagnets();
+rebuildFieldSeeds();
+
+/* -------------------------------------------------------------------- loop */
+let lastT = 0, acc = 0, tSim = 0, hudT = 0, fpsS = 60;
+const STEP = 1 / 120;    // small fixed step keeps 3x3-kernel forces stable
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.1) dt = 0.1;
+  fpsS += (1 / Math.max(dt, 1e-4) - fpsS) * 0.05;
+
+  acc += dt;
+  let steps = 0;
+  while (acc >= STEP && steps < 2) {
+    acc -= STEP;
+    tSim += STEP;
+    stepFluid(STEP);
+    steps++;
+  }
+
+  buildDensity();
+  const peakB = render(tSim);
+
+  hudT += dt;
+  if (hudT > 0.22) {
+    hudT = 0;
+    hP.textContent = NP.toLocaleString();
+    hM.textContent = magnets.length + ' / 6';
+    hB.textContent = (peakB * 1000).toFixed(1);
+    hV.textContent = PARAM.viscosity.toFixed(1);
+    hF.textContent = Math.round(fpsS);
+  }
+
+  frameCount++;
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

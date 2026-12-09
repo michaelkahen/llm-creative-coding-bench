@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fire &amp; Smoke · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#ffb16f;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 07</div><h1>Fire &amp; Smoke</h1><p>Combustion chamber · temperature, fuel and soot</p></div><div class="controls"><button id="ignite" aria-pressed="true">Ignite</button><button id="fuel" aria-pressed="false">Fuel</button><button id="brick" aria-pressed="false">Obstacle</button><button id="reset">Reset</button><label>Wind <input id="wind" type="range" min="-1.5" max="1.5" step=".05" value=".2"></label></div></header>
+<div class="plate"><canvas id="view" aria-label="Fire &amp; Smoke simulation"></canvas></div>
+<footer><p>DRAG TO BRUSH THE CHAMBER     ·     IGNITE LOADS AND LIGHTS A SMALL PATCH OF FUEL</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const X=180,Y=110,N=X*Y,gas=new Float32Array(N),solid=new Uint8Array(N);
+let heat=new Float32Array(N),smoke=new Float32Array(N),h2=new Float32Array(N),s2=new Float32Array(N),time=0,acc=0,last=0;
+const tile=raster(X,Y),tc=tile.getContext('2d'),pic=tc.createImageData(X,Y),out=pic.data;
+const palette=[[0,0,0],[35,3,3],[115,12,3],[224,38,6],[255,105,13],[255,173,40],[255,222,103],[255,251,207]], table=new Uint8Array(768);
+for(let i=0;i<256;i++){const t=i/255*7,k=Math.min(6,t|0),f=t-k;for(let c=0;c<3;c++)table[i*3+c]=palette[k][c]*(1-f)+palette[k+1][c]*f}
+let mode='ignite',down=false,bx=0,by=0;
+for(const id of ['ignite','fuel','brick'])$(id).onclick=()=>{mode=id;for(const b of ['ignite','fuel','brick'])$(b).ariaPressed=b===id};
+function reset(){gas.fill(0);solid.fill(0);heat.fill(0);smoke.fill(0);time=0;for(let y=Y-15;y<Y-7;y++)for(let x=45;x<X-45;x++){const k=y*X+x;gas[k]=.9;heat[k]=.58+Math.random()*.55}}
+$('reset').onclick=reset;
+function brush(x,y){const r=mode==='brick'?3.5:7;
+ for(let j=Math.max(1,Math.floor(y-r));j<Math.min(Y-1,y+r);j++)for(let i=Math.max(1,Math.floor(x-r));i<Math.min(X-1,x+r);i++){
+  const d=((i-x)**2+(j-y)**2)/(r*r),k=j*X+i;if(d>=1)continue;
+  if(mode==='brick'){solid[k]=1;gas[k]=heat[k]=smoke[k]=0}
+  else if(!solid[k]){gas[k]=Math.max(gas[k],.75*(1-d));if(mode==='ignite')heat[k]=Math.max(heat[k],1.25*(1-d))}
+ }
+}
+function drawBrush(e,begin){const [px,py]=pointer(e),x=px/W*X,y=py/H*Y;if(begin){bx=x;by=y}const count=Math.min(100,Math.ceil(Math.hypot(x-bx,y-by)/2)+1);for(let i=1;i<=count;i++)brush(bx+(x-bx)*i/count,by+(y-by)*i/count);bx=x;by=y}
+canvas.onpointerdown=e=>{down=true;canvas.setPointerCapture(e.pointerId);drawBrush(e,true)};canvas.onpointermove=e=>{if(down)drawBrush(e,false)};canvas.onpointerup=canvas.onpointercancel=()=>down=false;
+function fetch(f,k,own){return solid[k]?own:f[k]}
+function sample(f,x,y,own){const u=x|0,v=y|0,a=x-u,b=y-v,k=v*X+u;return (fetch(f,k,own)*(1-a)+fetch(f,k+1,own)*a)*(1-b)+(fetch(f,k+X,own)*(1-a)+fetch(f,k+X+1,own)*a)*b}
+function step(){
+ time+=1/60;const wind=+$('wind').value+.16*Math.sin(time*.74);
+ // The burner feeds fuel along an uneven bed. Heat-driven reaction consumes local fuel and makes soot.
+ for(let x=46;x<X-46;x++){
+  const k=(Y-10)*X+x,f=.5+.28*Math.sin(x*.31+time*3.2)+.18*Math.sin(x*.71-time*5.8);
+  if(!solid[k]){gas[k]=Math.min(1,gas[k]+.124*f+.023*Math.random());heat[k]=Math.max(heat[k],.50+.47*f)}
+ }
+ for(let y=1;y<Y-1;y++)for(let x=1;x<X-1;x++){
+  const k=y*X+x;if(solid[k])continue;
+  const r=Math.min(gas[k],Math.max(0,heat[k]-.35)*.19);gas[k]-=r;heat[k]=Math.min(2.3,heat[k]+r*3.0);smoke[k]=Math.min(2,smoke[k]+r*.65);
+ }
+ // Backtrace through coherent drifting airflow. Buoyancy varies with local heat and soot.
+ for(let y=1;y<Y-1;y++){
+  const layer=.24*Math.sin(y*.116-time*1.87)+.27*Math.sin(y*.057+time*1.1);
+  for(let x=1;x<X-1;x++){
+   const k=y*X+x;if(solid[k]){h2[k]=s2[k]=0;continue}
+   const h=heat[k],s=smoke[k],vx=wind+layer+.34*Math.sin(x*.098+y*.075+time*2.9),vy=.34+Math.min(2.15,1.53*h+2.35*s)+.22*Math.sin(x*.19-time*2.4);
+   let u=clamp(x-vx,0,X-1.001),v=clamp(y+vy,0,Y-1.001);
+   if(solid[(Math.round((y+v)*.5))*X+Math.round((x+u)*.5)]||solid[Math.round(v)*X+Math.round(u)]){u=x;v=y}
+   const hd=(fetch(heat,k-1,h)+fetch(heat,k+1,h)+fetch(heat,k-X,h)+fetch(heat,k+X,h))*.25;
+   const sd=(fetch(smoke,k-1,s)+fetch(smoke,k+1,s)+fetch(smoke,k-X,s)+fetch(smoke,k+X,s))*.25;
+   h2[k]=(.90*sample(heat,u,v,h)+.10*hd)*.974;s2[k]=(.93*sample(smoke,u,v,s)+.07*sd)*(.980+.014*y/Y);
+  }
+ }
+ let swap=heat;heat=h2;h2=swap;swap=smoke;smoke=s2;s2=swap;
+}
+function frame(ms){
+ acc+=Math.min(.055,(ms-last)/1000);last=ms;while(acc>=1/60){step();acc-=1/60}
+ let burning=0;
+ for(let i=0,p=0;i<N;i++,p+=4){
+  const x=i%X,y=(i/X)|0,h=heat[i],s=Math.min(1,smoke[i]*10.5),k=clamp(((h-.045)*140)|0,0,255)*3;
+  const grid=x%15===0||y%15===0?3:0,b=4+8*y/Y+grid,d=gas[i]*9,v=Math.min(1,h);
+  if(h>.41)burning++;
+  out[p]=solid[i]?53:b+d+table[k]+s*(59+25*v);
+  out[p+1]=solid[i]?69:b+table[k+1]+s*(65+8*v);
+  out[p+2]=solid[i]?81:b+5+table[k+2]+s*(77-17*v);out[p+3]=255;
+ }
+ tc.putImageData(pic,0,0);ctx.drawImage(tile,0,0,W,H);ctx.save();ctx.globalCompositeOperation='screen';ctx.globalAlpha=.28;ctx.filter='blur(10px)';ctx.drawImage(tile,0,0,W,H);ctx.restore();
+ readout.textContent=`${X}×${Y} CELLS / ${burning} HOT / ${mode.toUpperCase()} BRUSH`;requestAnimationFrame(frame);
+}
+reset();new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: Cells hotter than the ignition threshold consume their local fuel and add heat and soot in proportion to the reaction. Semi-Lagrangian backtracing carries the fields with coherent wind and buoyancy driven by local heat and smoke, while a solid mask blocks advection and diffusion. Bounded reaction, interpolated transport, fixed steps and continual dissipation keep the fields finite. -->
+</body></html>

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tearable Cloth · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#ffc39f;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 11</div><h1>Tearable Cloth</h1><p>Selvedge · a suspended textile under changing load</p></div><div class="controls"><button id="grab" aria-pressed="true">Grab</button><button id="cut" aria-pressed="false">Cut</button><button id="ball" aria-pressed="false">Move sphere</button><button id="reset">Reweave</button><label>Wind <input id="wind" type="range" min="0" max="2" step=".05" value="1"></label></div></header>
+<div class="plate"><canvas id="view" aria-label="Tearable Cloth simulation"></canvas></div>
+<footer><p>DRAG TO GRAB     ·     SHIFT-DRAG OR RIGHT-DRAG TO CUT     ·     MOVE THE SPHERE WITH ITS OWN TOOL</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const U=940,V=650,C=47,R=33,N=C*R,S=12.5;
+const x=new Float32Array(N),y=new Float32Array(N),z=new Float32Array(N),px=new Float32Array(N),py=new Float32Array(N),pz=new Float32Array(N), pin=new Uint8Array(N);
+const links=[],faces=[], map=new Map();
+function key(a,b){return Math.min(a,b)*N+Math.max(a,b)}
+function link(a,b,len,str,bend=false){const l={a,b,len,str,bend,on:true};if(bend)l.via=[map.get(key(a,(a+b)/2)),map.get(key((a+b)/2,b))];links.push(l);map.set(key(a,b),l);return l}
+function face(a,b,c){faces.push({a,b,c,edges:[map.get(key(a,b)),map.get(key(b,c)),map.get(key(c,a))],stripe:((a%C)%12<2||((a/C)|0)%12<2),hem:a%C<2||a%C>C-4||a>=N-C*3})}
+for(let j=0;j<R;j++)for(let i=0;i<C;i++){
+ const a=j*C+i;if(i+1<C)link(a,a+1,S,.99);if(j+1<R)link(a,a+C,S,.99);
+ if(i+1<C&&j+1<R){link(a,a+C+1,S*Math.SQRT2,.78);link(a+1,a+C,S*Math.SQRT2,.65)}
+}
+for(let j=0;j<R;j++)for(let i=0;i<C;i++){
+ const a=j*C+i;if(i+2<C)link(a,a+2,S*2,.22,true);if(j+2<R)link(a,a+2*C,S*2,.22,true);
+ if(i+1<C&&j+1<R){face(a,a+1,a+C+1);face(a,a+C+1,a+C)}
+}
+let cuts=0,bx=559,by=353,bz=-69,br=98,time=0,acc=0,last=0,mode='grab',action='',held=-1,mx=0,my=0;
+function reset(){
+ for(let j=0;j<R;j++)for(let i=0;i<C;i++){const k=j*C+i;px[k]=x[k]=U/2+(i-(C-1)/2)*S*.91;py[k]=y[k]=72+j*S*.89;pz[k]=z[k]=Math.sin(i*.48)*8*(1-Math.exp(-j*.13));pin[k]=j===0&&(i%6===0||i===C-1)}
+ for(const l of links)l.on=true;cuts=0;held=-1;action='';bx=559;by=353;
+}
+$('reset').onclick=reset;
+for(const id of ['grab','cut','ball'])$(id).onclick=()=>{mode=id;for(const t of ['grab','cut','ball'])$(t).ariaPressed=t===id};
+function uv(e){const [a,b]=pointer(e);return [clamp(a/W*U,0,U),clamp(b/H*V,0,V)]}
+function cut(ax,ay,bx,by){const dx=bx-ax,dy=by-ay,d=dx*dx+dy*dy||1;
+ for(const l of links)if(l.on){const u=(x[l.a]+x[l.b])*.5,v=(y[l.a]+y[l.b])*.5,t=clamp(((u-ax)*dx+(v-ay)*dy)/d,0,1);if((u-ax-t*dx)**2+(v-ay-t*dy)**2<123){l.on=false;if(!l.bend)cuts++}}
+}
+canvas.oncontextmenu=e=>e.preventDefault();canvas.onpointerdown=e=>{
+ [mx,my]=uv(e);action=e.button===2||e.shiftKey?'cut':mode;canvas.setPointerCapture(e.pointerId);
+ if(action==='cut')cut(mx,my,mx,my);else if(action==='ball'){bx=mx;by=my}else{
+  let best=35**2;held=-1;for(let i=0;i<N;i++)if(!pin[i]){const d=(mx-x[i])**2+(my-y[i])**2;if(d<best){best=d;held=i}}
+ }
+};
+canvas.onpointermove=e=>{if(!action)return;const [u,v]=uv(e);if(action==='cut')cut(mx,my,u,v);if(action==='ball'){bx=u;by=v}mx=u;my=v};
+canvas.onpointerup=canvas.onpointercancel=()=>{action='';held=-1};
+function step(){
+ time+=1/60;const wind=+$('wind').value;
+ // Verlet: previous positions encode damped velocity; wind acts coherently in depth and across the weave.
+ for(let i=0;i<N;i++)if(!pin[i]){
+  const a=x[i],b=y[i],c=z[i];x[i]+=clamp((a-px[i])*.982,-18,18)+wind*.112*Math.sin(b*.013-time*1.9);y[i]+=clamp((b-py[i])*.982,-18,18)+.33;
+  z[i]+=clamp((c-pz[i])*.978,-18,18)+wind*(.35*Math.sin(a*.014+b*.011-time*2.1)+.24*Math.sin(b*.03+time*2.9));px[i]=a;py[i]=b;pz[i]=c;
+ }
+ for(let pass=0;pass<7;pass++){
+  // Relax each active edge by inverse mass; pinned nodes and the grab have zero inverse mass.
+  if(held>=0){x[held]+=(mx-x[held])*.24;y[held]+=(my-y[held])*.24;z[held]+=(26-z[held])*.17}
+  for(const l of links)if(l.on&&(!l.via||(l.via[0].on&&l.via[1].on))){
+   const a=l.a,b=l.b,wa=pin[a]||a===held?0:1,wb=pin[b]||b===held?0:1;if(!wa&&!wb)continue;
+   const dx=x[b]-x[a],dy=y[b]-y[a],dz=z[b]-z[a],d=Math.sqrt(dx*dx+dy*dy+dz*dz);if(d<.0001)continue;
+   if(held>=0&&!l.bend&&d>l.len*3.2){l.on=false;cuts++;continue}
+   const f=(d-l.len)*l.str/(d*(wa+wb)),u=f*wa,v=f*wb;x[a]+=dx*u;y[a]+=dy*u;z[a]+=dz*u;x[b]-=dx*v;y[b]-=dy*v;z[b]-=dz*v;
+  }
+  for(let i=0;i<N;i++)if(!pin[i]){
+   const dx=x[i]-bx,dy=y[i]-by,dz=z[i]-bz,d2=dx*dx+dy*dy+dz*dz;
+   if(d2<br*br){if(d2<.0001)z[i]=bz+br;else{const f=br/Math.sqrt(d2);x[i]=bx+dx*f;y[i]=by+dy*f;z[i]=bz+dz*f}}
+   x[i]=clamp(x[i],-140,U+140);y[i]=clamp(y[i],0,V+110);z[i]=clamp(z[i],-180,240);
+  }
+ }
+}
+function frame(ms){
+ acc+=Math.min(.045,(ms-last)/1000);last=ms;while(acc>=1/60){step();acc-=1/60}
+ ctx.fillStyle='#141222';ctx.fillRect(0,0,W,H);ctx.save();ctx.scale(W/U,H/V);
+ const bg=ctx.createRadialGradient(U*.5,V*.32,15,U*.5,V*.54,V*.69);bg.addColorStop(0,'#423149');bg.addColorStop(1,'#151321');ctx.fillStyle=bg;ctx.fillRect(0,0,U,V);
+ ctx.strokeStyle='#e9bcc923';ctx.beginPath();for(let h=40;h<U;h+=40){ctx.moveTo(h,0);ctx.lineTo(h,V)}for(let j=40;j<V;j+=40){ctx.moveTo(0,j);ctx.lineTo(U,j)}ctx.stroke();
+ const sphere=ctx.createRadialGradient(bx-br*.29,by-br*.39,2,bx,by,br);sphere.addColorStop(0,'#a8b5ca');sphere.addColorStop(.48,'#536477');sphere.addColorStop(1,'#151f31');ctx.fillStyle=sphere;ctx.beginPath();ctx.arc(bx,by,br,0,TAU);ctx.fill();
+ ctx.strokeStyle='#a79bb3';ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(165,66);ctx.lineTo(U-165,66);ctx.stroke();
+ for(const f of faces){
+  // Missing structural edges remove their adjacent faces. Normals are calculated from actual 3D geometry.
+  if(!f.edges[0].on||!f.edges[1].on||!f.edges[2].on)continue;
+  const {a,b,c}=f,ux=x[b]-x[a],uy=y[b]-y[a],uz=z[b]-z[a],vx=x[c]-x[a],vy=y[c]-y[a],vz=z[c]-z[a];
+  const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+  const light=Math.max(0,(-.45*nx-.38*ny+.80*nz)/(Math.sqrt(nx*nx+ny*ny+nz*nz)||1));
+  ctx.fillStyle=`hsl(${f.hem?37:f.stripe?13:351},${f.hem?75:58}%,${25+44*light+(f.stripe?9:0)}%)`;
+  ctx.strokeStyle=ctx.fillStyle;ctx.lineWidth=.85;ctx.beginPath();ctx.moveTo(x[a],y[a]);ctx.lineTo(x[b],y[b]);ctx.lineTo(x[c],y[c]);ctx.closePath();ctx.fill();ctx.stroke();
+ }
+ ctx.fillStyle='#f6cf9e';for(let i=0;i<C;i++)if(pin[i])ctx.fillRect(x[i]-2,63,4,12);
+ ctx.restore();readout.textContent=`${C}×${R} POINTS / ${cuts} SEVERED LINKS / ${mode.toUpperCase()} TOOL`;requestAnimationFrame(frame);
+}
+reset();new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: Verlet integration reconstructs velocity from current and previous positions, then adds gravity and smooth wind in three dimensions. Seven relaxation passes enforce structural, shear and bending constraints and project penetrating points onto the sphere. Cutting deactivates intersected links, removes adjoining triangles and disables bending constraints that would otherwise bridge the tear. -->
+</body></html>

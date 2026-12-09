@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fluid Text — MICHAEL</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070c; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: crosshair; }
+  #stage { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; left: 16px; top: 14px; color: #5f7f9a; font-size: 12px;
+    line-height: 1.8; pointer-events: none; user-select: none;
+    text-shadow: 0 1px 5px #000; }
+  #hud b { color: #cfe6ff; font-weight: 600; letter-spacing: 0.08em; }
+  #hud .v { color: #9fd8ff; }
+  #tip { position: fixed; right: 16px; bottom: 14px; color: #2b4152; font-size: 11px;
+    letter-spacing: 0.14em; user-select: none; pointer-events: none; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 48%,
+                rgba(0,2,6,0.8) 100%); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vig"></div>
+<div id="hud">
+  <div><b>FLUID TEXT</b> <span style="color:#2d4658">· spring assembly</span></div>
+  <div>particles <span class="v" id="nP">—</span> · fps <span class="v" id="nF">—</span></div>
+</div>
+<div id="tip">move the cursor to disturb the word</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   FLUID TEXT
+   ---------------------------------------------------------------------------
+   1. The word "MICHAEL" is rasterised once into an offscreen canvas. We read its
+      pixels back and keep every pixel whose alpha is above a threshold — those
+      become candidate target points. The sampling stride is chosen so the sample
+      count comfortably exceeds the particle budget, then particles are assigned
+      a random subset, which keeps thin strokes ("I", "L") as dense as the rest.
+   2. Each particle integrates a damped spring around its target:
+
+            a  = K * (target - pos) - D * vel + jitter
+            vel += a * dt ;  pos += vel * dt
+
+      With K ~ 60 and D ~ 7 the system is slightly under-damped, so particles
+      overshoot, swing, and settle with a soft organic wobble instead of a
+      linear tween. A slow per-particle sine offset keeps the formed word alive.
+   3. The cursor applies a radial repulsion force that fades with distance;
+      removing it lets the spring pull the particle home.
+   =========================================================================== */
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+const nPEl = document.getElementById('nP');
+const nFEl = document.getElementById('nF');
+
+const COUNT = 1500;            // particles (>= 800 required)
+const WORD = 'MICHAEL';
+
+/* Per-particle state in typed arrays: zero allocation in the frame loop. */
+const px = new Float32Array(COUNT);
+const py = new Float32Array(COUNT);
+const vx = new Float32Array(COUNT);
+const vy = new Float32Array(COUNT);
+const tx = new Float32Array(COUNT);
+const ty = new Float32Array(COUNT);
+const ph = new Float32Array(COUNT);   // idle breathing phase
+const hue = new Float32Array(COUNT);
+const rad = new Float32Array(COUNT);
+
+let formed = true;             // particles are flying to targets?
+let W = 800, H = 600, dpr = 1;
+let textScale = 1, textOffX = 0, textOffY = 0, textW = 0, textH = 0;
+
+/* --------------------------------------------------------- target sampling */
+function computeTargets() {
+  /* Rasterise the word at a fixed, resolution-independent size. */
+  const probe = document.createElement('canvas').getContext('2d');
+  const FONT_PX = 200;
+  const FAMILY = '"Helvetica Neue", Arial, Helvetica, sans-serif';
+  const WEIGHT = 800;
+  probe.font = WEIGHT + ' ' + FONT_PX + 'px ' + FAMILY;
+  const metrics = probe.measureText(WORD);
+  const rawW = Math.ceil(metrics.width) + 40;
+  const rawH = Math.ceil(FONT_PX * 1.6);
+
+  const off = document.createElement('canvas');
+  off.width = rawW;
+  off.height = rawH;
+  const octx = off.getContext('2d');
+  octx.fillStyle = '#000';
+  octx.textBaseline = 'middle';
+  octx.textAlign = 'center';
+  octx.font = WEIGHT + ' ' + FONT_PX + 'px ' + FAMILY;
+  octx.fillText(WORD, rawW / 2, rawH / 2);
+
+  const data = octx.getImageData(0, 0, rawW, rawH).data;
+
+  /* Collect lit pixels with an adaptive stride. We want roughly 2.4x the
+     particle count so the random subset is evenly spread across all strokes. */
+  let stride = 2;
+  let xs = [], ys = [];
+  for (let attempt = 0; attempt < 6; attempt++) {
+    xs.length = 0; ys.length = 0;
+    for (let y = 0; y < rawH; y += stride) {
+      for (let x = 0; x < rawW; x += stride) {
+        if (data[(y * rawW + x) * 4 + 3] > 128) { xs.push(x); ys.push(y); }
+      }
+    }
+    if (xs.length > COUNT * 2.4) break;
+    stride = Math.max(1, stride - 1);
+    if (stride === 1) break;
+  }
+
+  /* Fit the word to ~78% of the viewport width. */
+  const targetWidth = Math.min(W * 0.80, H * 2.6);
+  textScale = targetWidth / rawW;
+  const drawW = rawW * textScale;
+  const drawH = rawH * textScale;
+  textOffX = (W - drawW) / 2;
+  textOffY = (H - drawH) / 2;
+
+  /* Assign a random target to every particle. If there are fewer samples than
+     particles we reuse samples with a tiny jitter so strokes stay solid. */
+  const nSamples = xs.length;
+  for (let i = 0; i < COUNT; i++) {
+    const k = nSamples > 0 ? (Math.random() * nSamples) | 0 : 0;
+    const jx = nSamples > 0 && nSamples < COUNT ? (Math.random() - 0.5) * stride * 1.4 : 0;
+    const jy = nSamples > 0 && nSamples < COUNT ? (Math.random() - 0.5) * stride * 1.4 : 0;
+    tx[i] = textOffX + (xs[k] + jx) * textScale;
+    ty[i] = textOffY + (ys[k] + jy) * textScale;
+  }
+}
+
+/* ------------------------------------------------------------------ scatter */
+function scatter(instant) {
+  for (let i = 0; i < COUNT; i++) {
+    if (instant) {
+      px[i] = Math.random() * W;
+      py[i] = Math.random() * H;
+      vx[i] = 0; vy[i] = 0;
+    } else {
+      const a = Math.random() * Math.PI * 2;
+      const r = 0.35 + Math.random() * 0.45;
+      px[i] = W * 0.5 + Math.cos(a) * W * r;
+      py[i] = H * 0.5 + Math.sin(a) * H * r;
+      vx[i] = (Math.random() - 0.5) * 60;
+      vy[i] = (Math.random() - 0.5) * 60;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------- resize */
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const prevW = W, prevH = H;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const hadTargets = textW > 0;
+  computeTargets();
+  textW = W; textH = H;
+
+  if (prevW > 0) {
+    // scale existing particle positions so a resize does not teleport them
+    const sx = W / prevW, sy = H / prevH;
+    for (let i = 0; i < COUNT; i++) { px[i] *= sx; py[i] *= sy; }
+  }
+  if (!hadTargets) {
+    // first layout: start scattered, then assemble
+    scatter(true);
+    assembledAt = performance.now();
+    formed = false;
+  }
+}
+
+/* ---------------------------------------------------------------- interaction */
+let mouseX = -9999, mouseY = -9999, mouseActive = false;
+const REPEL_R = 108;
+const REPEL_F = 90000;
+
+canvas.addEventListener('pointermove', (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouseX = e.clientX - r.left;
+  mouseY = e.clientY - r.top;
+  mouseActive = true;
+});
+canvas.addEventListener('pointerleave', () => { mouseActive = false; mouseX = mouseY = -9999; });
+canvas.addEventListener('pointerdown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouseX = e.clientX - r.left; mouseY = e.clientY - r.top; mouseActive = true;
+});
+
+/* Double-click: re-scatter and reassemble (satisfying to replay). */
+canvas.addEventListener('dblclick', () => {
+  scatter(true);
+  formed = false;
+  assembledAt = performance.now();
+});
+
+/* ------------------------------------------------------------------- physics */
+let assembledAt = 0;
+
+function stepPhysics(dt, t) {
+  // Spring constants: slightly under-damped for a springy settle.
+  const K = 62;        // stiffness
+  const DAMP = 7.2;    // viscous damping
+  const MAXV = 2600;   // safety clamp, prevents escapes on tab wake
+
+  const repR2 = REPEL_R * REPEL_R;
+  const mAct = mouseActive;
+
+  for (let i = 0; i < COUNT; i++) {
+    // ---- idle breathing: the target itself drifts a little ---------------
+    const breathe = 1.9;
+    const tgx = tx[i] + Math.sin(t * 1.35 + ph[i]) * breathe;
+    const tgy = ty[i] + Math.cos(t * 1.05 + ph[i] * 1.7) * breathe * 0.75;
+
+    // ---- spring: a = K*(target - pos) - D*v -----------------------------
+    let ax = (tgx - px[i]) * K - vx[i] * DAMP;
+    let ay = (tgy - py[i]) * K - vy[i] * DAMP;
+
+    // ---- cursor repulsion ------------------------------------------------
+    if (mAct) {
+      const dx = px[i] - mouseX;
+      const dy = py[i] - mouseY;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < repR2 && d2 > 0.5) {
+        const d = Math.sqrt(d2);
+        const fall = 1 - d / REPEL_R;             // linear falloff
+        const f = REPEL_F * fall * fall / d;
+        ax += dx * f;
+        ay += dy * f;
+      }
+    }
+
+    // ---- subtle organic noise so the word never freezes ------------------
+    ax += Math.sin(t * 2.1 + ph[i] * 3.0) * 12;
+    ay += Math.cos(t * 1.8 + ph[i] * 2.3) * 12;
+
+    vx[i] += ax * dt;
+    vy[i] += ay * dt;
+
+    // clamp velocity (keeps things sane after a long pause / huge drag)
+    if (vx[i] > MAXV) vx[i] = MAXV; else if (vx[i] < -MAXV) vx[i] = -MAXV;
+    if (vy[i] > MAXV) vy[i] = MAXV; else if (vy[i] < -MAXV) vy[i] = -MAXV;
+
+    px[i] += vx[i] * dt;
+    py[i] += vy[i] * dt;
+  }
+}
+
+/* ---------------------------------------------------------------- rendering */
+function render(t) {
+  // Fading plate instead of a clear: gives the particles comet trails.
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(5,7,12,0.30)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.globalCompositeOperation = 'lighter';
+
+  for (let i = 0; i < COUNT; i++) {
+    // colour drifts with horizontal position and with distance from target
+    const dist = Math.abs(tx[i] - px[i]) + Math.abs(ty[i] - py[i]);
+    const settle = Math.min(1, 1 / (1 + dist * 0.03));
+    const hh = hue[i] + (px[i] / W) * 46 + Math.sin(t * 0.6 + ph[i]) * 8;
+    const sat = 80;
+    const light = 34 + 42 * settle;
+
+    // streak from velocity for a sense of motion
+    const sp = Math.hypot(vx[i], vy[i]);
+    if (sp > 26) {
+      ctx.strokeStyle = 'hsla(' + hh.toFixed(0) + ',' + sat + '%,' + light.toFixed(0)
+                      + '%,' + Math.min(0.5, sp / 900) + ')';
+      ctx.lineWidth = rad[i] * 0.9;
+      ctx.beginPath();
+      ctx.moveTo(px[i], py[i]);
+      ctx.lineTo(px[i] - vx[i] * 0.012, py[i] - vy[i] * 0.012);
+      ctx.stroke();
+    }
+
+    // particle body (squares give a slightly more "fluid grid" feel)
+    const r = rad[i];
+    ctx.fillStyle = 'hsla(' + hh.toFixed(0) + ',' + sat + '%,' + light.toFixed(0)
+                  + '%,0.9)';
+    ctx.fillRect(px[i] - r * 0.5, py[i] - r * 0.5, r, r);
+
+    // sparse glow samples (cheap bloom: no shadowBlur per particle)
+    if ((i & 3) === 0) {
+      ctx.fillStyle = 'hsla(' + hh.toFixed(0) + ',95%,' + (light + 16).toFixed(0)
+                    + '%,0.07)';
+      ctx.beginPath();
+      ctx.arc(px[i], py[i], r * 3.4, 0, 6.2831853);
+      ctx.fill();
+    }
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* --------------------------------------------------------------------- init */
+for (let i = 0; i < COUNT; i++) {
+  ph[i] = Math.random() * Math.PI * 2;
+  hue[i] = 185 + Math.random() * 60;   // cyan -> blue-violet band
+  rad[i] = 1.5 + Math.random() * 1.6;
+}
+
+window.addEventListener('resize', resize);
+resize();
+textW = W;
+
+/* --------------------------------------------------------------------- loop */
+let lastT = 0, fpsSmooth = 60, hudTimer = 0;
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.05) dt = 0.05;              // capped timestep (spring stability)
+  fpsSmooth += (1 / Math.max(dt, 1e-4) - fpsSmooth) * 0.06;
+
+  const t = now / 1000;
+  // two substeps for a crisper spring response at low frame rates
+  stepPhysics(dt * 0.5, t);
+  stepPhysics(dt * 0.5, t);
+  render(t);
+
+  hudTimer += dt;
+  if (hudTimer > 0.2) {
+    hudTimer = 0;
+    const settle = performance.now() - assembledAt;
+    nPEl.textContent = COUNT + (settle < 2400 ? ' · assembling' : ' · formed');
+    nFEl.textContent = Math.round(fpsSmooth);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

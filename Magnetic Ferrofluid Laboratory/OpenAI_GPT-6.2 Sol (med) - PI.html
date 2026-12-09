@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ferrofluid Laboratory · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#b1caff;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 08</div><h1>Ferrofluid Laboratory</h1><p>Field response of a continuous metallic suspension</p></div><div class="controls"><button id="add">Add pole</button><button id="flip">Flip</button><button id="remove">Remove</button><button id="field" aria-pressed="false">Field overlay</button><label>Strength <input id="power" type="range" min=".25" max="2.5" step=".05" value="1"></label></div></header>
+<div class="plate"><canvas id="view" aria-label="Ferrofluid Laboratory simulation"></canvas></div>
+<footer><p>DRAG A POLE TO SHAPE THE FLUID     ·     CLICK TO SELECT     ·     N / S INDICATE SIGN</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const U=160,V=96,X=196,Y=118,N=X*Y,A=4200,C=3,GX=Math.ceil(U/C),GY=Math.ceil(V/C);
+const x=new Float32Array(A),y=new Float32Array(A),vx=new Float32Array(A),vy=new Float32Array(A),ax=new Float32Array(A),ay=new Float32Array(A),next=new Int32Array(A),head=new Int32Array(GX*GY),density=new Float32Array(N),blur=new Float32Array(N),surface=new Float32Array(N);
+const tile=raster(X,Y),tc=tile.getContext('2d'),img=tc.createImageData(X,Y),out=img.data;
+const poles=[{x:53,y:47,p:1,s:1},{x:105,y:47,p:-1,s:1},{x:84,y:65,p:1,s:.68}];
+let selected=0,show=false,drag=false,acc=0,last=0,fx=0,fy=0;
+for(let i=0;i<A;i++){const a=i*2.39996323,r=Math.sqrt((i+.5)/A);x[i]=U*.5+Math.cos(a)*58*r;y[i]=V*.5+Math.sin(a)*28*r}
+// The signed, softened inverse-square field is shared by particles, surface shading and the overlay.
+function field(x,y){
+ fx=fy=0;for(const q of poles){const dx=q.x-x,dy=q.y-y,d=dx*dx+dy*dy+52,k=q.p*q.s*278/(d*Math.sqrt(d));fx+=dx*k;fy+=dy*k}
+}
+function pick(i){selected=i;if(i>=0)$('power').value=poles[i].s;$('power').disabled=$('flip').disabled=$('remove').disabled=i<0}
+$('add').onclick=()=>{if(poles.length<7){poles.push({x:20+Math.random()*120,y:14+Math.random()*68,p:poles.length%2?-1:1,s:1});pick(poles.length-1)}};
+$('flip').onclick=()=>{if(selected>=0)poles[selected].p*=-1};$('remove').onclick=()=>{if(selected>=0){poles.splice(selected,1);pick(poles.length?0:-1)}};
+$('field').onclick=()=>{show=!show;$('field').ariaPressed=show};$('power').oninput=()=>{if(selected>=0)poles[selected].s=+$('power').value};
+canvas.onpointerdown=e=>{const [a,b]=pointer(e),u=a*U/W,v=b*V/H;let nearest=-1,d=9;for(let i=0;i<poles.length;i++){const p=poles[i],d2=Math.hypot(p.x-u,p.y-v);if(d2<d){d=d2;nearest=i}}if(nearest>=0){pick(nearest);drag=true;canvas.setPointerCapture(e.pointerId)}};
+canvas.onpointermove=e=>{if(!drag||selected<0)return;const [a,b]=pointer(e);poles[selected].x=clamp(a*U/W,4,U-4);poles[selected].y=clamp(b*V/H,4,V-4)};canvas.onpointerup=canvas.onpointercancel=()=>drag=false;
+function step(){
+ // Rebuild linked buckets each step; only inspect the 3×3 neighborhood for short-range forces.
+ head.fill(-1);for(let i=0;i<A;i++){const k=((y[i]/C)|0)*GX+((x[i]/C)|0);next[i]=head[k];head[k]=i}
+ for(let i=0;i<A;i++){
+  const a=x[i],b=y[i],gx=(a/C)|0,gy=(b/C)|0;field(a,b);
+  ax[i]+=fx*.14+(U/2-a)*.0008;ay[i]+=fy*.14+(V/2-b)*.0021;
+  let lax=ax[i],lay=ay[i];
+  // Apply each pair once, with equal and opposite pressure/cohesion. Buckets are in descending index order.
+  for(let g=Math.max(0,gy-1);g<=gy;g++)for(let h=Math.max(0,gx-1);h<=(g<gy?Math.min(GX-1,gx+1):gx);h++){
+   const same=g===gy&&h===gx;let j=same?next[i]:head[g*GX+h];
+   for(;j!==-1;j=next[j]){
+    const dx=x[j]-a,dy=y[j]-b,d2=dx*dx+dy*dy;if(d2>=9||d2<.000001)continue;
+    const f=d2<1.55?-.43*(1.55-d2):.0029*(d2-1.55)*(9-d2),u=f*dx,v=f*dy;
+    lax+=u;lay+=v;ax[j]-=u;ay[j]-=v;
+   }
+  }
+  ax[i]=lax;ay[i]=lay;
+ }
+ for(let i=0;i<A;i++){
+  vx[i]=clamp((vx[i]+ax[i]*.40)*.815,-1.6,1.6);vy[i]=clamp((vy[i]+ay[i]*.40)*.815,-1.6,1.6);ax[i]=ay[i]=0;
+  const a=x[i]+vx[i],b=y[i]+vy[i];x[i]=clamp(a,2,U-2);y[i]=clamp(b,2,V-2);if(a!==x[i]&&(a<2||a>U-2))vx[i]*=-.34;if(b!==y[i]&&(b<2||b>V-2))vy[i]*=-.34;
+ }
+}
+function frame(ms){
+ acc+=Math.min(.043,(ms-last)/1000);last=ms;while(acc>=1/36){step();acc-=1/36}
+ density.fill(0);
+ // Bilinear particle splats, followed by a separable kernel, reconstruct a continuous surface.
+ for(let i=0;i<A;i++){const u=x[i]*X/U,v=y[i]*Y/V,ix=u|0,iy=v|0,a=u-ix,b=v-iy,k=iy*X+ix;density[k]+=(1-a)*(1-b);density[k+1]+=a*(1-b);density[k+X]+=(1-a)*b;density[k+X+1]+=a*b}
+ for(let j=0;j<Y;j++)for(let i=2;i<X-2;i++){const k=j*X+i;blur[k]=(density[k-2]+4*density[k-1]+6*density[k]+4*density[k+1]+density[k+2])/16}
+ for(let j=2;j<Y-2;j++)for(let i=2;i<X-2;i++){
+  const k=j*X+i,d=(blur[k-X*2]+4*blur[k-X]+6*blur[k]+4*blur[k+X]+blur[k+X*2])/16,u=i*U/X,v=j*V/Y;
+  if(d>.056){field(u,v);const mag=Math.sqrt(fx*fx+fy*fy),band=Math.cos((u*fy-v*fx)/(mag||1)*1.7+Math.cos(u*.12+v*.1)*2.5),r=Math.max(0,band),ridge=r*r*r*r*r;surface[k]=d+ridge*Math.min(.34,mag*.52)*Math.min(1,d*2.2)}else surface[k]=d;
+ }
+ for(let j=0;j<Y;j++)for(let i=0;i<X;i++){
+  const k=j*X+i,p=k*4,d=surface[k],cover=clamp((d-.064)*14,0,1),sx=(surface[k+(i<X-1)]-surface[k-(i>0)])*8,sy=(surface[k+(j<Y-1?X:0)]-surface[k-(j>0?X:0)])*8;
+  const n=1/Math.sqrt(1+sx*sx+sy*sy),spec=Math.max(0,(.29*sx-.58*sy+.76)*n)**13,rim=Math.min(1,Math.hypot(sx,sy)*.72),light=Math.max(0,(.23*sx+.55*sy+.80)*n)**4;
+  const bg=13+(j%14===0||i%14===0?7:0)+4*Math.sin(i/X*Math.PI)*Math.sin(j/Y*Math.PI),ink=7+light*24+spec*171+rim*27;
+  out[p]=bg*(1-cover)+ink*.90*cover;out[p+1]=(bg+6)*(1-cover)+ink*1.08*cover;out[p+2]=(bg+14)*(1-cover)+(ink*1.33+13)*cover;out[p+3]=255;
+ }
+ tc.putImageData(img,0,0);ctx.drawImage(tile,0,0,W,H);
+ if(show){ctx.strokeStyle='#b7d6ff70';ctx.beginPath();for(let i=6;i<U;i+=6)for(let j=6;j<V;j+=6){field(i,j);const s=clamp(Math.hypot(fx,fy)*.29,0,.73),px=i*W/U,py=j*H/V;ctx.moveTo(px,py);ctx.lineTo(px+fx*s*W/U,py+fy*s*H/V)}ctx.stroke()}
+ ctx.textAlign='center';ctx.textBaseline='middle';ctx.font='bold 12px monospace';
+ for(let i=0;i<poles.length;i++){const p=poles[i],a=p.x*W/U,b=p.y*H/V,r=12+p.s*3;ctx.strokeStyle=p.p>0?'#ffbe8c':'#99d7ff';ctx.fillStyle='#10151de8';ctx.lineWidth=i===selected?2:1;ctx.beginPath();ctx.arc(a,b,r,0,TAU);ctx.fill();ctx.stroke();ctx.fillStyle=ctx.strokeStyle;ctx.fillText(p.p>0?'N':'S',a,b+.5)}
+ readout.textContent=`${A.toLocaleString()} SAMPLES / ${poles.length} POLES / ${selected>=0?poles[selected].s.toFixed(2)+' FIELD STRENGTH':'NO SELECTION'}`;requestAnimationFrame(frame);
+}
+pick(0);new ResizeObserver(fit).observe(canvas);fit();requestAnimationFrame(frame);
+</script>
+<!-- Technique: Particles combine softened signed magnetic forces with contact pressure, outer-band cohesion, damping and weak container centering. A fixed bucket grid limits local force calculations to nearby candidates. Bilinear splats and a small blur kernel reconstruct density, which is thresholded and lit by its gradients. Field-aligned ridge modulation adds dynamic surface detail at the lower raster resolution. -->
+</body></html>

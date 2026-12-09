@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Infinite Terrain — procedural ASCII landscape</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #05070c; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #view { display: block; width: 100vw; height: 100vh; }
+  #hud { position: fixed; left: 16px; top: 14px; color: #7fa2b8; font-size: 11px;
+    line-height: 1.9; letter-spacing: 0.12em; pointer-events: none;
+    user-select: none; text-shadow: 0 1px 6px #000; }
+  #hud b { color: #dff1ff; letter-spacing: 0.22em; }
+  #hud span { color: #9fd6c0; }
+  #vig { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 46%, rgba(0,0,0,0) 55%,
+                rgba(0,2,5,0.7) 100%);
+    mix-blend-mode: multiply; }
+  #scan { position: fixed; inset: 0; pointer-events: none; opacity: 0.22;
+    background: repeating-linear-gradient(0deg, rgba(120,220,255,0.10) 0 1px,
+                rgba(0,0,0,0) 1px 2px); }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="vig"></div>
+<div id="scan"></div>
+<div id="hud">
+  <div><b>INFINITE TERRAIN</b></div>
+  <div>layer offsets <span id="hOff">—</span></div>
+  <div><span id="hPhase">—</span></div>
+  <div><span id="hGrid">—</span></div>
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   INFINITE TERRAIN — procedural ASCII landscape
+   ---------------------------------------------------------------------------
+   NOISE.  A hand-written value-noise implementation:
+     - hash(x, y) turns integer lattice coordinates into a pseudo-random [0,1)
+       value (a sine hash, deterministic across runs).
+     - noise2(x, y) bilinearly interpolates the four lattice corners using a
+       quintic fade curve 6t^5-15t^4+10t^3 (C2 continuous → no visible grid).
+     - fbm() stacks 4 octaves at doubling frequency and halving amplitude, which
+       produces believable ridges and valleys instead of white noise.
+
+   SEAMLESS SCROLL.  Nothing is ever tiled. Every layer samples the noise field
+   at  worldX = column * xScale + scroll * layerSpeed  with scroll increasing
+   forever. Because the noise domain is infinite, the resulting landscape is
+   infinite too: there is no tile edge to line up, and therefore no seam.
+   Parallax comes from giving each layer a different scroll multiplier.
+
+   CHARACTER RAMP.  Elevation is mapped through " .:-~=+*#%@" to imply sky,
+   water, hills and rock. Inside a mountain band the ramp is modulated by a
+   second 2-D fbm sample, so slopes get texture rather than flat fill.
+   =========================================================================== */
+
+const canvas = document.getElementById('view');
+const ctx = canvas.getContext('2d', { alpha: false });
+const hOff = document.getElementById('hOff');
+const hPhase = document.getElementById('hPhase');
+const hGrid = document.getElementById('hGrid');
+
+/* -------------------------------------------------------------- noise core */
+function hash2(x, y) {
+  // Deterministic pseudo-random value per integer lattice point.
+  let n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+  n -= Math.floor(n);
+  return n;
+}
+function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+
+function noise2(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const u = fade(xf), v = fade(yf);
+  const a = hash2(xi, yi);
+  const b = hash2(xi + 1, yi);
+  const c = hash2(xi, yi + 1);
+  const d = hash2(xi + 1, yi + 1);
+  const ab = a + (b - a) * u;
+  const cd = c + (d - c) * u;
+  return ab + (cd - ab) * v;
+}
+
+/* Fractal Brownian motion: 4 octaves. Returns roughly [0,1]. */
+function fbm(x, y, octaves) {
+  let amp = 0.5, freq = 1.0, sum = 0, norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    sum += noise2(x * freq, y * freq) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.03;      // slightly off 2.0 to avoid octave alignment patterns
+  }
+  return sum / norm;
+}
+
+/* Ridged variant: folds the noise so peaks become sharp mountain crests. */
+function ridged(x, y, octaves) {
+  let amp = 0.5, freq = 1.0, sum = 0, norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    let n = noise2(x * freq, y * freq);
+    n = 1 - Math.abs(n * 2 - 1);
+    sum += n * n * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.07;
+  }
+  return sum / norm;
+}
+
+/* ---------------------------------------------------------------- the grid */
+let cols = 100, rows = 34;
+let colW = 10, rowH = 16, fontSize = 15;
+let dpr = 1, W = 0, H = 0;
+
+const RAMP = " .:-~=+*#%@";        // 11 steps: 0 = empty sky, 10 = solid rock
+// Terrain ramp: same idea but without "~", which would read as water inside
+// the mountains.
+const TERRAIN_RAMP = " .:-=+*#%@";
+
+function layout() {
+  W = window.innerWidth; H = window.innerHeight;
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  // Pick a font size that keeps the character grid dense enough to read as a
+  // landscape but cheap enough to redraw every frame (cap ~5600 cells).
+  fontSize = 15;
+  for (let i = 0; i < 40; i++) {
+    colW = fontSize * 0.60;
+    rowH = fontSize * 1.06;
+    cols = Math.floor(W / colW);
+    rows = Math.floor(H / rowH);
+    if (cols * rows <= 5600 && cols >= 60 && rows >= 30) break;
+    fontSize += 1;
+  }
+  cols = Math.max(60, cols);
+  rows = Math.max(30, rows);
+
+  ctx.font = fontSize + 'px ui-monospace, Menlo, Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  hGrid.textContent = 'grid ' + cols + '\u00d7' + rows + ' chars';
+}
+
+/* ------------------------------------------------------------ scene state */
+let scroll = 0;            // master scroll, in columns
+let dayPhase = 0.30;       // 0..1, drives the day/night colour cycle
+const DAY_SPEED = 0.012;   // cycles per second
+
+/* Star field: fixed lattice positions that twinkle; regenerated only on resize. */
+let stars = [];
+function buildStars() {
+  stars = [];
+  const n = Math.floor(cols * rows * 0.045);
+  for (let i = 0; i < n; i++) {
+    stars.push({
+      x: Math.floor(Math.random() * cols),
+      y: Math.floor(Math.random() * rows * 0.58),
+      p: Math.random() * Math.PI * 2,
+      b: 0.35 + Math.random() * 0.65
+    });
+  }
+}
+
+/* ------------------------------------------------------------- boundaries */
+// Layer definitions: base row (fraction of rows), amplitude (fraction), freq,
+// scroll multiplier, and colours for day and night.
+const LAYERS = [
+  { base: 0.560, amp: 0.26, freq: 0.026, speed: 0.20, haze: 0.62,
+    day: [96, 126, 152], night: [34, 52, 78] },
+  { base: 0.700, amp: 0.24, freq: 0.048, speed: 0.50, haze: 0.30,
+    day: [58, 96, 112], night: [22, 40, 56] },
+  { base: 0.845, amp: 0.17, freq: 0.082, speed: 1.00, haze: 0.0,
+    day: [34, 62, 74], night: [14, 26, 36] }
+];
+
+/* Water band sits at the very bottom and scrolls fastest. */
+const WATER_TOP = 0.895;
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+/* ---------------------------------------------------------------- rendering */
+let lastRowTop = new Int16Array(3), lastRowBase = new Int16Array(3);
+function render(t) {
+  // --- daylight factor ------------------------------------------------
+  const daylight = 0.5 + 0.5 * Math.sin(dayPhase * Math.PI * 2 - Math.PI * 0.5);
+  const night = 1 - daylight;
+  const lerpC = (a, b, k) => Math.round(a + (b - a) * k);
+
+  // --- sky gradient ----------------------------------------------------
+  const skyTop = 'rgb(' + lerpC(6, 26, daylight) + ',' + lerpC(9, 44, daylight)
+               + ',' + lerpC(20, 74, daylight) + ')';
+  const skyBot = 'rgb(' + lerpC(20, 128, daylight) + ',' + lerpC(26, 108, daylight)
+               + ',' + lerpC(44, 118, daylight) + ')';
+  const g = ctx.createLinearGradient(0, 0, 0, H * 0.72);
+  g.addColorStop(0, skyTop);
+  g.addColorStop(1, skyBot);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // --- sun / moon ------------------------------------------------------
+  const sunX = ((dayPhase * 1.4 + 0.3) % 1.4) * cols - cols * 0.25;
+  const sunY = rows * 0.30 - Math.sin(clamp01(dayPhase) * Math.PI) * rows * 0.22;
+
+  const hz = ctx.createRadialGradient(sunX * colW, sunY * rowH, 0,
+                                      sunX * colW, sunY * rowH, Math.max(W, H) * 0.5);
+  hz.addColorStop(0, 'rgba(255,' + Math.round(170 + 50 * daylight) + ',120,'
+                   + (0.08 + 0.18 * daylight) + ')');
+  hz.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = hz;
+  ctx.fillRect(0, 0, W, H);
+
+  // --- stars (night only) ----------------------------------------------
+  if (night > 0.3) {
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < stars.length; i++) {
+      const s = stars[i];
+      const tw = 0.4 + 0.6 * Math.abs(Math.sin(t * 0.9 + s.p));
+      const a = (night - 0.3) * s.b * tw;
+      if (a < 0.04) continue;
+      ctx.fillStyle = 'rgba(200,225,255,' + a.toFixed(3) + ')';
+      ctx.fillText(tw > 0.85 ? '*' : '.', (s.x + 0.5) * colW, (s.y + 0.5) * rowH);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  // --- sun disc ---------------------------------------------------------
+  if (daylight > 0.1) {
+    ctx.fillStyle = 'rgba(255,236,180,' + (0.30 + 0.45 * daylight) + ')';
+    ctx.fillText('()', (sunX + 0.5) * colW, (sunY + 0.5) * rowH);
+  }
+  if (night > 0.55) {
+    ctx.fillStyle = 'rgba(215,235,255,' + (0.30 + 0.40 * night) + ')';
+    ctx.fillText('O', (cols * 0.76 + 0.5) * colW, (rows * 0.15 + 0.5) * rowH);
+  }
+
+  // --- clouds: sparse, high, very slow parallax -------------------------
+  const cloudScroll = scroll * 0.05;
+  const cloudTop = Math.floor(rows * 0.42);
+  for (let y = 0; y < cloudTop; y++) {
+    for (let x = 0; x < cols; x++) {
+      const n = fbm((x + cloudScroll) * 0.085, y * 0.30 + 12.7, 3);
+      if (n < 0.645) continue;
+      const k = (n - 0.645) / 0.13;                // 0..1
+      // Only the strongest part of the field becomes cloud characters, which
+      // keeps the sky readable instead of turning into a texture wall.
+      const ch = k > 0.72 ? '=' : k > 0.42 ? '-' : '.';
+      const a = (0.05 + 0.16 * k) * (0.4 + 0.6 * daylight);
+      ctx.fillStyle = 'rgba(' + Math.round(210 + 30 * daylight) + ','
+                    + Math.round(214 + 24 * daylight) + ',' + Math.round(228) + ','
+                    + a.toFixed(3) + ')';
+      ctx.fillText(ch, (x + 0.5) * colW, (y + 0.5) * rowH);
+    }
+  }
+
+  // --- terrain ranges (far -> near) -------------------------------------
+  for (let li = 0; li < LAYERS.length; li++) {
+    const L = LAYERS[li];
+    const baseRow = Math.round(L.base * rows);
+    const ampRow = L.amp * rows;
+    const wob = scroll * L.speed;
+
+    const r0 = lerpC(L.night[0], L.day[0], daylight);
+    const g0 = lerpC(L.night[1], L.day[1], daylight);
+    const b0 = lerpC(L.night[2], L.day[2], daylight);
+
+    for (let x = 0; x < cols; x++) {
+      const wx = (x + wob) * L.freq;
+      const rn = ridged(wx, li * 7.3 + 1.7, 4);
+      const bn = fbm(wx * 0.55 + 40.0, li * 3.1, 3);
+      const elev = clamp01(rn * 0.74 + bn * 0.40 - 0.07);
+      const topRow = Math.max(1, Math.round(baseRow - elev * ampRow));
+
+      const height = Math.max(1, baseRow - topRow);
+      for (let y = topRow; y <= baseRow; y++) {
+        if (y < 0 || y >= rows) continue;
+
+        // 0 at the ridge line, 1 at the foot of the range
+        const d = (y - topRow) / height;
+
+        // Mostly a vertical gradient (so each range reads as a clean
+        // silhouette) with a little 2-D noise for rocky texture.
+        const tex = fbm((x + wob * 1.35) * 0.26, y * 0.5 + li * 11.0, 2);
+
+        // Character choice comes from the *2-D* noise, not from depth: a
+        // depth-driven ramp would just paint horizontal stripes. The vertical
+        // gradient is handled by colour below, which reads as lit slopes.
+        let ci = 2 + Math.floor((tex * 0.85 + 0.1) * (TERRAIN_RAMP.length - 2));
+        if (d > 0.82) ci += 1;                 // ground is a little denser
+        if (li === 0) ci -= 1;                 // haze thins the far range
+        if (ci < 1) ci = 1;
+        if (ci > TERRAIN_RAMP.length - 1) ci = TERRAIN_RAMP.length - 1;
+        const ch = TERRAIN_RAMP[ci];
+        if (ch === ' ') continue;
+
+        let v = 0.30 + 0.62 * (1 - d) + 0.14 * (tex - 0.5);
+        if (d > 0.9) v += 0.10;
+        if (li === 0) v = v * 0.70 + 0.16;
+        if (v < 0.05) continue;
+        const lum = 0.55 + 0.85 * v;
+        const warm = daylight * Math.max(0, 0.26 - d) * 2.0;
+        const rr = Math.min(255, r0 * lum + 130 * warm);
+        const gg = Math.min(255, g0 * lum + 88 * warm);
+        const bb = Math.min(255, b0 * lum + 40 * warm);
+        ctx.fillStyle = 'rgb(' + Math.round(rr) + ',' + Math.round(gg)
+                      + ',' + Math.round(bb) + ')';
+        ctx.fillText(ch, (x + 0.5) * colW, (y + 0.5) * rowH);
+      }
+    }
+  }
+
+  // --- foreground water --------------------------------------------------
+  const wTop = Math.round(WATER_TOP * rows);
+  const wScroll = scroll * 1.5;
+  for (let y = wTop; y < rows; y++) {
+    const depth = (y - wTop) / Math.max(1, rows - wTop);
+    for (let x = 0; x < cols; x++) {
+      const ph1 = (x + wScroll) * 0.32 + t * 1.6 + y * 0.8;
+      const s = Math.sin(ph1) * 0.6 + Math.sin((x + wScroll * 0.5) * 0.15 - t * 0.8) * 0.4;
+      const ch = s > 0.5 ? '~' : s > 0.05 ? '-' : s > -0.45 ? '=' : '_';
+      const lr = lerpC(8, 34, daylight) + 46 * Math.max(0, s);
+      const lg = lerpC(22, 74, daylight) + 60 * Math.max(0, s);
+      const lb = lerpC(38, 116, daylight) + 54 * Math.max(0, s);
+      ctx.fillStyle = 'rgb(' + Math.round(Math.min(255, lr - depth * 10)) + ','
+                    + Math.round(Math.min(255, lg - depth * 14)) + ','
+                    + Math.round(Math.min(255, lb - depth * 18)) + ')';
+      ctx.fillText(ch, (x + 0.5) * colW, (y + 0.5) * rowH);
+    }
+  }
+
+  // --- atmospheric vignette ---------------------------------------------
+  const vg = ctx.createLinearGradient(0, 0, 0, H);
+  vg.addColorStop(0, 'rgba(3,5,10,0.45)');
+  vg.addColorStop(0.3, 'rgba(3,5,10,0)');
+  vg.addColorStop(0.82, 'rgba(2,4,8,0)');
+  vg.addColorStop(1, 'rgba(2,4,8,0.72)');
+  ctx.fillStyle = vg;
+  ctx.fillRect(0, 0, W, H);
+}
+/* -------------------------------------------------------------------- loop */
+let lastT = 0, hudTimer = 0, fpsAcc = 0, fpsN = 0;
+const SCROLL_SPEED = 13.0;    // columns per second at the near layer
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.1) dt = 0.1;
+
+  const t = now / 1000;
+
+  scroll += dt * SCROLL_SPEED;
+  dayPhase = (dayPhase + dt * DAY_SPEED) % 1;
+
+  render(t);
+
+  hudTimer += dt;
+  fpsAcc += dt; fpsN++;
+  if (hudTimer > 0.35) {
+    hudTimer = 0;
+    const dayName = (dayPhase > 0.25 && dayPhase < 0.75) ? 'day' : 'night';
+    hOff.textContent = scroll.toFixed(0) + ' / ' +
+                        (scroll * 0.52).toFixed(0) + ' / ' +
+                        (scroll * 0.22).toFixed(0);
+    hPhase.textContent = dayName + ' \u00b7 cycle ' + (dayPhase * 100).toFixed(0) + '%';
+    fpsAcc = 0; fpsN = 0;
+  }
+
+  requestAnimationFrame(loop);
+}
+
+window.addEventListener('resize', () => { layout(); buildStars(); });
+layout();
+buildStars();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bioluminescent Slime Mold — emergent transport network</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #03080a; overflow: hidden;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #veil { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 45%, rgba(0,0,0,0) 40%,
+                rgba(0,4,6,0.75) 100%); }
+  #sim { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  #hud {
+    position: fixed; left: 16px; top: 14px; color: #6fe6c8; font-size: 12px;
+    line-height: 1.75; pointer-events: none; user-select: none;
+    text-shadow: 0 0 12px rgba(30,220,160,0.35), 0 1px 4px #000;
+  }
+  #hud b { color: #b6ffe8; font-weight: 600; letter-spacing: 0.06em; }
+  #hud .k { color: #2f7f6a; }
+  #tips {
+    position: fixed; right: 16px; bottom: 14px; text-align: right;
+    color: #2c5d55; font-size: 11px; line-height: 1.8; user-select: none;
+    pointer-events: none;
+  }
+  #tips span { color: #57c8ac; }
+</style>
+</head>
+<body>
+<canvas id="sim"></canvas>
+<div id="veil"></div>
+<div id="hud">
+  <div><b>PHYSARUM · NETWORK</b></div>
+  <div id="hAgents">agents —</div>
+  <div id="hNutrients">nutrients —</div>
+  <div id="hState">state —</div>
+  <div id="hSpeed">speed —</div>
+</div>
+<div id="tips">
+  <div><span>click</span> add nutrient &nbsp;·&nbsp; <span>shift+drag</span> barrier</div>
+  <div><span>right-drag</span> erase &nbsp;·&nbsp; <span>C</span> clear barriers
+       &nbsp;·&nbsp; <span>, / .</span> speed</div>
+</div>
+
+<script>
+"use strict";
+/* ===========================================================================
+   BIOLUMINESCENT SLIME MOLD  (Physarum polycephalum style)
+   ---------------------------------------------------------------------------
+   Every agent is an identical, stateless rule-follower. Each step it looks at
+   the shared trail map at three points around its heading:
+
+        left  = trail(heading - SENSOR_ANGLE)
+        fwd   = trail(heading)
+        right = trail(heading + SENSOR_ANGLE)
+
+   If both flanking sensors read stronger than the centre the agent is in a
+   junction and picks a random direction; otherwise it rotates toward whichever
+   flank is stronger, then always adds a little random jitter so the colony
+   keeps exploring instead of locking into one path. It moves forward, wraps
+   around the toroidal world, and deposits trail at its new cell.
+
+   The trail map is diffused (3x3, mass preserving-ish) and decayed each step.
+   Diffusion lets a route bleed sideways so agents can find it; decay erases
+   unused routes. Frequently walked routes therefore reinforce themselves while
+   exploratory tracks vanish — the whole network is a side effect of that loop.
+   =========================================================================== */
+
+const canvas = document.getElementById('sim');
+const ctx = canvas.getContext('2d', { alpha: false });
+const veil = document.getElementById('veil');
+
+/* --------------------------------------------------------------- constants */
+const N_AGENTS = 9000;
+const SENSOR_ANGLE = 0.62;     // radians between sensors
+const SENSOR_DIST = 7.0;       // cells
+const TURN = 0.42;             // radians per step when correcting heading
+const JITTER = 0.34;           // random heading noise (keeps it exploratory)
+const MOVE = 1.05;             // cells per step
+const DEPOSIT = 0.075;         // trail added per visit
+const DECAY = 0.9625;          // per-step trail decay
+const TRAIL_CAP = 14.0;
+const ATTRACT_RADIUS = 26;     // nutrient influence radius (cells)
+const ATTRACT_TURN = 0.16;
+
+/* ------------------------------------------------------------------ world */
+let GW = 300, GH = 180, NCELL = GW * GH;
+
+let trail, trail2, barrier;
+let ax, ay, aa;                       // agent position + heading (typed arrays)
+let agents = N_AGENTS;
+
+let nutrientsX = [], nutrientsY = [];
+const NODE_R = 8.0;                   // nutrient core radius in cells
+
+/* --------------------------------------------------------------- build maps */
+function initFields(w, h) {
+  GW = Math.max(80, Math.floor(w));
+  GH = Math.max(60, Math.floor(h));
+  NCELL = GW * GH;
+  trail = new Float32Array(NCELL);
+  trail2 = new Float32Array(NCELL);
+  barrier = new Uint8Array(NCELL);
+  ax = new Float32Array(N_AGENTS);
+  ay = new Float32Array(N_AGENTS);
+  aa = new Float32Array(N_AGENTS);
+  for (let i = 0; i < N_AGENTS; i++) {
+    ax[i] = Math.random() * GW;
+    ay[i] = Math.random() * GH;
+    aa[i] = Math.random() * Math.PI * 2;
+  }
+  // Seed nutrient nodes spread around the field.
+  nutrientsX = [GW * 0.22, GW * 0.74, GW * 0.52, GW * 0.36, GW * 0.80];
+  nutrientsY = [GH * 0.26, GH * 0.22, GH * 0.72, GH * 0.80, GH * 0.62];
+}
+
+/* ------------------------------------------------------------- simulation */
+/* One step of the whole system. Everything is inlined to avoid allocation. */
+function step() {
+  const w = GW, h = GH;
+  const tr = trail, bar = barrier;
+
+  // ---- 1. agents: sense -> steer -> move -> deposit ---------------------
+  for (let i = 0; i < N_AGENTS; i++) {
+    let x = ax[i], y = ay[i], a = aa[i];
+
+    // Sensor sample helper (inlined three times below for speed).
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const lx = x + Math.cos(a - SENSOR_ANGLE) * SENSOR_DIST;
+    const ly = y + Math.sin(a - SENSOR_ANGLE) * SENSOR_DIST;
+    const rx = x + Math.cos(a + SENSOR_ANGLE) * SENSOR_DIST;
+    const ry = y + Math.sin(a + SENSOR_ANGLE) * SENSOR_DIST;
+    const fx = x + ca * SENSOR_DIST;
+    const fy = y + sa * SENSOR_DIST;
+
+    // wrap sensor coordinates into the torus
+    const slx = ((lx | 0) % w + w) % w, sly = ((ly | 0) % h + h) % h;
+    const srx = ((rx | 0) % w + w) % w, sry = ((ry | 0) % h + h) % h;
+    const sfx = ((fx | 0) % w + w) % w, sfy = ((fy | 0) % h + h) % h;
+
+    const L = tr[sly * w + slx];
+    const R = tr[sry * w + srx];
+    const F = tr[sfy * w + sfx];
+
+    // ---- steering ------------------------------------------------------
+    if (F > L && F > R) {
+      // straight ahead is best: keep going (tiny drift keeps it organic)
+      a += (Math.random() - 0.5) * JITTER * 0.6;
+    } else if (L > R) {
+      a -= TURN;
+    } else if (R > L) {
+      a += TURN;
+    } else {
+      // flat reading (empty space or a junction): explore
+      a += (Math.random() - 0.5) * JITTER * 2.2;
+    }
+
+    // ---- nutrient bias: lean toward the closest useful source -----------
+    // Nutrients act as weak attractors; they don't hand out paths, they only
+    // tilt the heading a little, so the network still grows bottom-up.
+    let bestD = ATTRACT_RADIUS, bestA = 0, found = false;
+    for (let n = 0; n < nutrientsX.length; n++) {
+      const dx = nutrientsX[n] - x, dy = nutrientsY[n] - y;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < bestD) { bestD = d; bestA = Math.atan2(dy, dx); found = true; }
+    }
+    if (found) {
+      let diff = bestA - a;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      a += diff * ATTRACT_TURN;
+    }
+
+    // normalize heading so cos/sin stay precise over long runs
+    if (a > Math.PI) a -= Math.PI * 2;
+    else if (a < -Math.PI) a += Math.PI * 2;
+
+    // ---- move (with barrier avoidance) ---------------------------------
+    let nx = x + Math.cos(a) * MOVE;
+    let ny = y + Math.sin(a) * MOVE;
+    if (nx < 0) nx += w; else if (nx >= w) nx -= w;
+    if (ny < 0) ny += h; else if (ny >= h) ny -= h;
+
+    const cell = (ny | 0) * w + (nx | 0);
+    if (bar[cell]) {
+      // Bounce off the obstacle: reverse and add a decisive random turn.
+      a += Math.PI * (0.55 + Math.random() * 0.6);
+      if (a > Math.PI) a -= Math.PI * 2; else if (a < -Math.PI) a += Math.PI * 2;
+      nx = x; ny = y;
+    } else {
+      const t = tr[cell] + DEPOSIT;
+      tr[cell] = t > TRAIL_CAP ? TRAIL_CAP : t;
+    }
+
+    ax[i] = nx; ay[i] = ny; aa[i] = a;
+  }
+
+  // ---- 2. diffusive blur + decay ---------------------------------------
+  // 3x3 mass-conserving kernel: 0.4 self + 0.15 to each of the 4 neighbours.
+  // Barrier cells stay at zero: trail may not diffuse through walls.
+  const t2 = trail2;
+  for (let y = 0; y < h; y++) {
+    const ym = y === 0 ? h - 1 : y - 1;
+    const yp = y === h - 1 ? 0 : y + 1;
+    const ro = y * w, ru = ym * w, rd = yp * w;
+    for (let x = 0; x < w; x++) {
+      const xm = x === 0 ? w - 1 : x - 1;
+      const xp = x === w - 1 ? 0 : x + 1;
+      const i = ro + x;
+      if (bar[i]) { t2[i] = 0; continue; }
+      const self = tr[i];
+      const l = bar[ro + xm] ? self : tr[ro + xm];
+      const r = bar[ro + xp] ? self : tr[ro + xp];
+      const u = bar[ru + x] ? self : tr[ru + x];
+      const dn = bar[rd + x] ? self : tr[rd + x];
+      let v = (self * 0.4 + (l + r + u + dn) * 0.15) * DECAY;
+      if (v < 1e-5) v = 0;
+      t2[i] = v;
+    }
+  }
+  // swap buffers (no allocation)
+  trail = t2; trail2 = tr;
+
+  // ---- 3. nutrient cores glow: constant gentle deposition ---------------
+  // Keeps the immediate surroundings of each source rich so routes terminate
+  // in a visible "food" hub instead of a dead end.
+  for (let n = 0; n < nutrientsX.length; n++) {
+    const r = NODE_R + 3;
+    const cx = nutrientsX[n] | 0, cy = nutrientsY[n] | 0;
+    for (let dy = -r; dy <= r; dy++) {
+      const yy = (cy + dy + h) % h;
+      for (let dx = -r; dx <= r; dx++) {
+        const d2 = dx * dx + dy * dy;
+        if (d2 > r * r) continue;
+        const xx = (cx + dx + w) % w;
+        const i = yy * w + xx;
+        if (barrier[i]) continue;
+        const g = 0.06 * (1 - Math.sqrt(d2) / r);
+        const v = trail[i] + g;
+        trail[i] = v > TRAIL_CAP ? TRAIL_CAP : v;
+      }
+    }
+  }
+}
+
+/* --------------------------------------------------------------- rendering */
+const off = document.createElement('canvas');
+let offCtx = off.getContext('2d');
+let img = null, data32 = null;
+
+function buildRenderBuffers() {
+  off.width = GW; off.height = GH;
+  offCtx = off.getContext('2d');
+  img = offCtx.createImageData(GW, GH);
+  data32 = new Uint32Array(img.data.buffer);
+}
+
+function render(time) {
+  const w = GW, h = GH, tr = trail, bar = barrier;
+  const pulse = 0.5 + 0.5 * Math.sin(time * 1.7);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+
+      if (bar[i]) {
+        // Barriers: cold slate with a faint hazard hatch.
+        const hatch = ((x + y) & 7) === 0 ? 26 : 10;
+        data32[i] = 0xff221510 | 0;  // placeholder, replaced below
+        const r = 8 + hatch * 0.4, g = 14 + hatch * 0.5, b = 20 + hatch * 0.6;
+        data32[i] = 0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+        continue;
+      }
+
+      // Nonlinear tone map: self-normalising, so the field can never saturate
+      // the whole screen into one flat colour.
+      const v = tr[i];
+      let d = 1 - Math.exp(-v * 0.42);
+      if (d > 1) d = 1;
+
+      // Base: deep teal bloom -> bright cyan core, with a violet fringe and a
+      // warm gold boost for the densest reinforced veins.
+      const core = d * d * d;
+      let r = 6 + 26 * d + 118 * core;
+      let g = 20 + 150 * d + 92 * core;
+      let b = 26 + 128 * d + 70 * core;
+      // violet tint on mid-density exploratory trails
+      const violet = Math.max(0, 0.55 - Math.abs(d - 0.32) * 2.2);
+      r += 62 * violet; g += 8 * violet; b += 88 * violet;
+      // gold shimmer where the network is densest, slowly pulsing
+      if (d > 0.72) {
+        const gk = (d - 0.72) / 0.28 * (0.55 + 0.45 * pulse);
+        r += 96 * gk; g += 68 * gk; b += 8 * gk;
+      }
+
+      if (r > 255) r = 255; if (g > 255) g = 255; if (b > 255) b = 255;
+      data32[i] = 0xff000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+    }
+  }
+
+  offCtx.putImageData(img, 0, 0);
+
+  // Clear the visible canvas with a near-black wash then upscale the field.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#020607';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  const cw = canvas.width, chh = canvas.height;
+  const scaleX = cw / GW, scaleY = chh / GH;
+
+  // pass 1: crisp-ish base
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+  ctx.drawImage(off, 0, 0, cw, chh);
+
+  // pass 2: additive bloom (same image, larger, very transparent) — cheap glow
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.34;
+  ctx.drawImage(off, -cw * 0.012, -chh * 0.012, cw * 1.024, chh * 1.024);
+  ctx.globalAlpha = 0.18;
+  ctx.drawImage(off, -cw * 0.03, -chh * 0.03, cw * 1.06, chh * 1.06);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  // ---- nutrient nodes ---------------------------------------------------
+  for (let n = 0; n < nutrientsX.length; n++) {
+    const px = nutrientsX[n] * scaleX, py = nutrientsY[n] * scaleY;
+    const rr = Math.max(6, NODE_R * scaleX * 0.75);
+    const glow = ctx.createRadialGradient(px, py, 0, px, py, rr * 4.2);
+    glow.addColorStop(0, 'rgba(180,255,225,0.95)');
+    glow.addColorStop(0.18, 'rgba(70,255,190,0.55)');
+    glow.addColorStop(0.55, 'rgba(20,150,140,0.16)');
+    glow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(px, py, rr * 4.2, 0, 6.2831853);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(226,255,246,0.92)';
+    ctx.beginPath();
+    ctx.arc(px, py, rr * 0.42, 0, 6.2831853);
+    ctx.fill();
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  // ---- agent sparks: only a sample, so the field stays the star ----------
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.fillStyle = 'rgba(140,255,225,0.34)';
+  const step = 9;
+  for (let i = 0; i < N_AGENTS; i += step) {
+    const px = ax[i] * scaleX, py = ay[i] * scaleY;
+    ctx.fillRect(px, py, 1.4, 1.4);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* --------------------------------------------------------------- interaction */
+let painting = false, erase = false, shiftHeld = false;
+const BRUSH = 5;
+
+function paintAt(clientX, clientY, add) {
+  const rect = canvas.getBoundingClientRect();
+  const gx = Math.floor((clientX - rect.left) / rect.width * GW);
+  const gy = Math.floor((clientY - rect.top) / rect.height * GH);
+  for (let dy = -BRUSH; dy <= BRUSH; dy++) {
+    const y = gy + dy;
+    if (y < 0 || y >= GH) continue;
+    for (let dx = -BRUSH; dx <= BRUSH; dx++) {
+      const x = gx + dx;
+      if (x < 0 || x >= GW) continue;
+      if (dx * dx + dy * dy > BRUSH * BRUSH) continue;
+      const i = y * GW + x;
+      if (add) { barrier[i] = 1; trail[i] = 0; }
+      else if (barrier[i]) { barrier[i] = 0; }
+    }
+  }
+}
+
+function addNutrient(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const gx = (clientX - rect.left) / rect.width * GW;
+  const gy = (clientY - rect.top) / rect.height * GH;
+  if (nutrientsX.length >= 8) { nutrientsX.shift(); nutrientsY.shift(); }
+  nutrientsX.push(gx); nutrientsY.push(gy);
+}
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  if (e.button === 2) { painting = true; erase = true; paintAt(e.clientX, e.clientY, false); return; }
+  if (e.shiftKey) { painting = true; erase = false; paintAt(e.clientX, e.clientY, true); return; }
+  addNutrient(e.clientX, e.clientY);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!painting) return;
+  paintAt(e.clientX, e.clientY, !erase);
+});
+
+canvas.addEventListener('pointerup', (e) => {
+  painting = false; erase = false;
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'c' || e.key === 'C') { barrier.fill(0); }
+  if (e.key === ',') speedWant = Math.max(1, speedWant - 1);
+  if (e.key === '.') speedWant = Math.min(3, speedWant + 1);
+  if (e.key === ' ') { running = !running; }
+});
+
+/* -------------------------------------------------------------------- setup */
+let vw = 0, vh = 0;
+let speedWant = 1;
+let running = true;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.6);
+  vw = window.innerWidth; vh = window.innerHeight;
+  canvas.width = Math.floor(vw * dpr);
+  canvas.height = Math.floor(vh * dpr);
+  canvas.style.width = vw + 'px';
+  canvas.style.height = vh + 'px';
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // Match the simulation grid to the window aspect while keeping cell count
+  // in a range that holds 9000 agents at a smooth frame rate.
+  const aspect = vw / Math.max(1, vh);
+  let gw = Math.round(Math.sqrt(40000 * aspect));
+  if (gw < 200) gw = 200; if (gw > 420) gw = 420;
+  let gh = Math.round(gw / aspect);
+  if (gh < 90) gh = 90; if (gh > 340) gh = 340;
+  initFields(gw, gh);
+  buildRenderBuffers();
+}
+
+window.addEventListener('resize', resize);
+resize();
+
+/* HUD refs */
+const hAgents = document.getElementById('hAgents');
+const hNutrients = document.getElementById('hNutrients');
+const hState = document.getElementById('hState');
+const hSpeed = document.getElementById('hSpeed');
+
+/* --------------------------------------------------------------------- loop */
+let lastT = 0, tSim = 0, fpsSmooth = 60, hudTimer = 0;
+
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (dt > 0.2) dt = 0.2;
+  fpsSmooth += (1 / Math.max(dt, 1e-4) - fpsSmooth) * 0.05;
+  tSim += dt;
+
+  if (running) {
+    const steps = speedWant;
+    for (let s = 0; s < steps; s++) step();
+  }
+
+  render(tSim);
+
+  hudTimer += dt;
+  if (hudTimer > 0.2) {
+    hudTimer = 0;
+    hAgents.textContent = 'agents ' + N_AGENTS.toLocaleString()
+      + ' \u00b7 ' + Math.round(fpsSmooth) + ' fps';
+    hNutrients.textContent = 'nutrients ' + nutrientsX.length;
+    hState.textContent = 'state ' + (running ? 'foraging' : 'paused')
+      + ' \u00b7 field ' + GW + '\u00d7' + GH;
+    hSpeed.textContent = 'speed ' + speedWant + 'x \u00b7 decay ' + DECAY.toFixed(3);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

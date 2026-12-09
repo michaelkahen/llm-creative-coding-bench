@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fluid Text · Field Studies</title>
+<style>
+:root{color-scheme:dark;--accent:#ffb6dc;--bg:#090e15;--ink:#e7edf4;--muted:#a4adba;--line:#ffffff28}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:12px ui-monospace,monospace}main{display:grid;grid-template-rows:auto minmax(200px,1fr) auto;min-height:100svh;height:100svh;padding:clamp(12px,2.6vw,40px);gap:14px;max-width:1920px;margin:auto}header,footer{display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap}.label{color:var(--accent);letter-spacing:.19em;font-weight:bold}h1{font:500 clamp(24px,4.2vw,60px)/1 system-ui,sans-serif;letter-spacing:-.055em;margin:.14em 0 .09em}p{margin:0;color:var(--muted);line-height:1.45}.plate{position:relative;min-height:0;border:1px solid var(--line);overflow:hidden;background:#050811}.plate:after{content:'';position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 55px #0005}canvas{display:block;width:100%;height:100%;touch-action:none}button,input{accent-color:var(--accent);font:inherit}button{padding:.5em .8em;border:1px solid var(--line);background:#ffffff08;color:var(--ink);cursor:pointer}button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.controls label{display:flex;align-items:center;gap:4px}input[type=range]{width:74px}#readout{color:var(--accent);font-variant-numeric:tabular-nums}
+</style>
+</head><body><main>
+<header><div><div class="label">FIELD STUDIES / 05</div><h1>Fluid Text</h1><p>MICHAEL · a name held together by elastic tension</p></div><div class="controls"><button id="scatter">Scatter</button></div></header>
+<div class="plate"><canvas id="view" aria-label="Fluid Text simulation"></canvas></div>
+<footer><p>MOVE THROUGH THE LETTERS TO DISPLACE THEM     ·     TAP TO SCATTER</p><span id="readout"></span></footer>
+</main><script>
+'use strict';
+const canvas=document.getElementById('view'), ctx=canvas.getContext('2d'), readout=document.getElementById('readout');
+const $=id=>document.getElementById(id), clamp=(v,a,b)=>Math.max(a,Math.min(b,v)), TAU=Math.PI*2;
+let W=1,H=1;
+function fit() {
+  const b=canvas.getBoundingClientRect(), d=Math.min(window.devicePixelRatio||1,2);
+  W=Math.max(1,b.width); H=Math.max(1,b.height);
+  canvas.width=Math.round(W*d); canvas.height=Math.round(H*d); ctx.setTransform(d,0,0,d,0,0);
+}
+function pointer(e) {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top]}
+function raster(w,h) {const c=document.createElement('canvas'); c.width=w;c.height=h;return c}
+const particles=[], mask=raster(1250,280), m=mask.getContext('2d',{willReadFrequently:true});
+m.font='900 220px system-ui';m.textAlign='center';m.textBaseline='middle';
+const mw=m.measureText('MICHAEL').width;
+m.translate(625,140);m.scale(Math.min(1,1170/mw),1);m.fillText('MICHAEL',0,0);
+const data=m.getImageData(0,0,1250,280).data;
+let minX=1250,maxX=0,minY=280,maxY=0;
+for(let y=2;y<280;y+=5)for(let x=2;x<1250;x+=5)if(data[(y*1250+x)*4+3]>165){
+  particles.push({u:x,v:y,x:0,y:0,vx:0,vy:0,phase:Math.random()*TAU,ink:0});
+  minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);
+}
+const palette=['#795bff','#a88cff','#d1a3ff','#f2b0f7','#ffc3df','#ffe2eb','#fdf6ff'];
+for(const p of particles)p.ink=clamp(Math.floor((p.u-minX)/(maxX-minX)*6+Math.random()*1.6),0,6);
+let last=0,px=-9999,py=-9999,started=false;
+function scatter(){for(const p of particles){p.x=Math.random()*W;p.y=Math.random()*H;p.vx=(Math.random()-.5)*W*.38;p.vy=(Math.random()-.5)*H*.38}}
+function resize(){const w=W,h=H;fit();if(!started){started=true;scatter()}else for(const p of particles){p.x*=W/w;p.y*=H/h}}
+$('scatter').onclick=scatter;
+canvas.onpointermove=e=>[px,py]=pointer(e);canvas.onpointerleave=()=>{px=py=-9999};
+canvas.onpointerdown=e=>{[px,py]=pointer(e);scatter()};
+canvas.onpointerup=e=>{if(e.pointerType!=='mouse')px=py=-9999};canvas.onpointercancel=()=>{px=py=-9999};
+function frame(ms){
+ const dt=Math.min(.033,(ms-last)/1000||.016), t=ms/1000;last=ms;
+ const s=Math.min(W*.87/(maxX-minX),H*.48/(maxY-minY)), cx=(minX+maxX)/2,cy=(minY+maxY)/2;
+ const radius=clamp(W*.095,48,136),dot=Math.max(.38,s*1.64);
+ const g=ctx.createRadialGradient(W*.5,H*.53,0,W*.5,H*.53,Math.max(W,H)*.61);g.addColorStop(0,'#21132e');g.addColorStop(1,'#080813');ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ ctx.strokeStyle='#d2aaff20';ctx.setLineDash([2,8]);ctx.beginPath();ctx.moveTo(0,H*.5);ctx.lineTo(W,H*.5);ctx.moveTo(W*.5,0);ctx.lineTo(W*.5,H);ctx.stroke();ctx.setLineDash([]);
+ // A damped spring accelerates each particle toward its sampled point; the cursor adds a compact impulse field.
+ for(const p of particles){
+   const tx=W*.5+(p.u-cx)*s*(1+.012*Math.sin(t*1.7))+Math.cos(t*2+p.phase)*dot*.48;
+   const ty=H*.5+(p.v-cy)*s+Math.sin(t*2+p.phase)*dot*.65;
+   let ax=24*(tx-p.x)-7.8*p.vx,ay=24*(ty-p.y)-7.8*p.vy;
+   const dx=p.x-px,dy=p.y-py,d2=dx*dx+dy*dy;
+   if(d2<radius*radius){const d=Math.sqrt(d2)+.001,f=3600*(1-d/radius)**2/d;ax+=dx*f;ay+=dy*f}
+   p.vx+=ax*dt;p.vy+=ay*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;
+ }
+ for(let j=0;j<palette.length;j++){
+   ctx.beginPath();for(const p of particles)if(p.ink===j){ctx.moveTo(p.x+dot,p.y);ctx.arc(p.x,p.y,dot,0,TAU)}
+   ctx.fillStyle=palette[j];ctx.shadowBlur=dot*3;ctx.shadowColor=palette[j];ctx.fill();
+ }
+ ctx.shadowBlur=0;requestAnimationFrame(frame);
+}
+readout.textContent=`${particles.length.toLocaleString()} PARTICLES / SPRING LATTICE`;
+new ResizeObserver(resize).observe(canvas);resize();requestAnimationFrame(frame);
+</script>
+<!-- Technique: An offscreen canvas paints MICHAEL in a heavy system font; regularly spaced samples of opaque pixels become particle targets. A spring constant of 24 and damping of 7.8 give a short overshoot and settle in roughly two seconds, while tiny moving offsets keep the letters breathing. -->
+</body></html>
